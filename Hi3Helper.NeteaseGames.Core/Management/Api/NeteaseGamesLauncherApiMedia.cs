@@ -33,29 +33,33 @@ public partial class NeteaseGamesLauncherApiMedia : LauncherApiMediaBase
     /// <summary>The logical name of the embedded key visual.</summary>
     public const string BackgroundResourceName = "background.jpg";
 
-    private string? _backgroundData;
+    private readonly string _profileKey;
+    private string? _embeddedBackgroundData;
 
     /// <summary>
     ///     Creates the media API.
     /// </summary>
     /// <param name="gamePathProvider">A callback that returns the installation path, or null (unused today).</param>
-    public NeteaseGamesLauncherApiMedia(Func<string?> gamePathProvider)
+    /// <param name="profileKey">Optional profile key for settings scoping.</param>
+    public NeteaseGamesLauncherApiMedia(Func<string?> gamePathProvider, string? profileKey = null)
     {
-        // The background is embedded, so neither the network nor the installation is touched.
+        _profileKey = string.IsNullOrWhiteSpace(profileKey)
+            ? NeteaseGamesGameSettingsStore.DefaultProfileKey
+            : profileKey.Trim();
     }
 
     /// <inheritdoc/>
     protected override HttpClient ApiResponseHttpClient
     {
-        get => throw new NotSupportedException("The background is embedded, no HTTP client is used.");
+        get => throw new NotSupportedException("The background is embedded or resolved by the host, no HTTP client is used.");
         set { }
     }
 
     /// <inheritdoc/>
     protected override Task<int> InitAsync(CancellationToken token)
     {
-        _backgroundData = ReadEmbeddedResourceAsBase64(BackgroundResourceName);
-        if (string.IsNullOrEmpty(_backgroundData))
+        _embeddedBackgroundData = ReadEmbeddedResourceAsBase64(BackgroundResourceName);
+        if (string.IsNullOrEmpty(_embeddedBackgroundData))
         {
             SharedStatic.InstanceLogger?.LogWarning(
                 "[NeteaseGamesMedia] The embedded background '{Name}' could not be read", BackgroundResourceName);
@@ -64,11 +68,47 @@ public partial class NeteaseGamesLauncherApiMedia : LauncherApiMediaBase
         return Task.FromResult(0);
     }
 
+    /// <summary>
+    ///     Resolves the active background entry (either a custom <c>https://</c> URL, a base64-encoded local image,
+    ///     or the embedded official key visual). Never returns a raw local filesystem path.
+    /// </summary>
+    internal string? ResolveActiveBackgroundPayload()
+    {
+        string custom = NeteaseGamesGameSettingsStore.GetFor(_profileKey).GetSnapshot().CustomBackground;
+        if (!string.IsNullOrWhiteSpace(custom))
+        {
+            if (custom.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                custom.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            {
+                return custom;
+            }
+
+            try
+            {
+                if (File.Exists(custom))
+                {
+                    byte[] bytes = File.ReadAllBytes(custom);
+                    if (bytes.Length > 0)
+                    {
+                        return Convert.ToBase64String(bytes);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                SharedStatic.InstanceLogger?.LogWarning(
+                    "[NeteaseGamesMedia] Custom background '{Path}' could not be read: {Msg}", custom, ex.Message);
+            }
+        }
+
+        return _embeddedBackgroundData ??= ReadEmbeddedResourceAsBase64(BackgroundResourceName);
+    }
+
     /// <inheritdoc/>
     public override void GetBackgroundFlag(out LauncherBackgroundFlag result)
     {
-        // A base64 payload the host writes itself, so no source flag is set.
-        result = string.IsNullOrEmpty(_backgroundData)
+        // Both https:// URLs and base64 payloads use TypeIsImage without IsSourceFile.
+        result = string.IsNullOrEmpty(ResolveActiveBackgroundPayload())
             ? LauncherBackgroundFlag.None
             : LauncherBackgroundFlag.TypeIsImage;
     }
@@ -79,7 +119,8 @@ public partial class NeteaseGamesLauncherApiMedia : LauncherApiMediaBase
     /// <inheritdoc/>
     public override void GetBackgroundEntries(out nint handle, out int count, out bool isDisposable, out bool isAllocated)
     {
-        if (string.IsNullOrEmpty(_backgroundData))
+        string? payload = ResolveActiveBackgroundPayload();
+        if (string.IsNullOrEmpty(payload))
         {
             handle = 0;
             count = 0;
@@ -90,7 +131,7 @@ public partial class NeteaseGamesLauncherApiMedia : LauncherApiMediaBase
 
         count = 1;
         PluginDisposableMemory<LauncherPathEntry> memory = PluginDisposableMemory<LauncherPathEntry>.Alloc(count);
-        memory[0].Write(_backgroundData, Span<byte>.Empty);
+        memory[0].Write(payload, Span<byte>.Empty);
 
         handle = memory.AsSafePointer();
         isDisposable = true;
@@ -134,7 +175,7 @@ public partial class NeteaseGamesLauncherApiMedia : LauncherApiMediaBase
     /// <inheritdoc/>
     public override void Dispose()
     {
-        _backgroundData = null;
+        _embeddedBackgroundData = null;
         IsDisposed = true;
         GC.SuppressFinalize(this);
     }

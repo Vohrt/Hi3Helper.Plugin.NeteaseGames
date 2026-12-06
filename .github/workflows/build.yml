@@ -1,0 +1,67 @@
+name: Build Plugin
+
+on:
+  push:
+    branches: [ "master" ]
+    paths-ignore:
+      - '**.md'
+      - '.gitignore'
+      - 'LICENSE'
+      - '.github/assets/**'
+      - '.github/ISSUE_TEMPLATE/**'
+  pull_request:
+    branches: [ "master" ]
+    paths-ignore:
+      - '**.md'
+      - '.gitignore'
+      - 'LICENSE'
+      - '.github/assets/**'
+      - '.github/ISSUE_TEMPLATE/**'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout code (with submodules)
+        uses: actions/checkout@v7
+        with:
+          submodules: 'recursive'
+
+      - name: Setup .NET 11.0
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Restore Solution
+        run: dotnet restore Hi3Helper.Plugin.NeteaseGames.slnx --runtime win-x64
+
+      - name: Run Unit Tests
+        shell: pwsh
+        run: |
+          dotnet build Hi3Helper.NeteaseGames.Tests/Hi3Helper.NeteaseGames.Tests.csproj -c Release -p:Platform=x64
+          if ($LASTEXITCODE -ne 0) { throw "Building tests failed with exit code $LASTEXITCODE" }
+          $exe = Get-ChildItem Hi3Helper.NeteaseGames.Tests/bin -Recurse -Filter Hi3Helper.NeteaseGames.Tests.exe | Select-Object -First 1
+          if (-not $exe) { throw "Test executable not found" }
+          & $exe.FullName
+          if ($LASTEXITCODE -ne 0) { throw "Unit tests failed with exit code $LASTEXITCODE" }
+
+      - name: Publish Hi3Helper.Plugin.SoR (NativeAOT)
+        run: >
+          dotnet publish Hi3Helper.Plugin.SoR/Hi3Helper.Plugin.SoR.csproj
+          -c Release
+          -r win-x64
+          /p:PublishProfile=ReleasePublish-O2
+          -o ./publish_output/Hi3Helper.Plugin.SoR
+
+      - name: Smoke Test SoR Native COM ABI
+        shell: pwsh
+        run: ./scripts/Test-NeteaseGamesNativePlugin.ps1 -DllPath ./publish_output/Hi3Helper.Plugin.SoR/SoR.dll -Game SoR
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NeteaseGames-ReleasePublish-O2
+          path: |
+            ./publish_output/**

@@ -164,12 +164,14 @@ public static class NeteaseGamesBaseAssembler
         NeteaseGamesDownloader downloader,
         Action<long, int>? progress,
         CancellationToken token,
-        Func<int, string>? shardFileName = null)
+        Func<int, string>? shardFileName = null,
+        int parallelism = ShardParallelism)
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(downloader);
 
         shardFileName ??= NeteaseGamesBaseLayoutPlanner.GetShardFileName;
+        int workers = Math.Clamp(parallelism, 1, NeteaseGamesGameSettingsStore.MaxParallelism);
 
         Directory.CreateDirectory(shardDirectory);
         Directory.CreateDirectory(stagingDirectory);
@@ -178,7 +180,7 @@ public static class NeteaseGamesBaseAssembler
 
         // The first failure wins; the rest of that shard is abandoned but other shards finish, so a retry only has
         // to redo what actually failed.
-        using SemaphoreSlim gate = new(ShardParallelism);
+        using SemaphoreSlim gate = new(workers);
         List<Task<string?>> running = [];
         try
         {

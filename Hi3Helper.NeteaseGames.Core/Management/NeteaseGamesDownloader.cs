@@ -10,6 +10,7 @@ using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core;
+using Hi3Helper.Plugin.Core.Utility;
 using Microsoft.Extensions.Logging;
 
 namespace Hi3Helper.NeteaseGames.Core.Management;
@@ -173,10 +174,38 @@ public sealed class NeteaseGamesDownloadPlan
     public bool IsRemoteListUnavailable { get; set; }
 
     /// <summary>
-    ///     Set for an <c>Install</c> plan. A fresh installation needs the base packages, which are not part of the
-    ///     patch list and cannot be downloaded yet, so the installer refuses with an explanation.
+    ///     Set for an <c>Install</c> plan whose base or shader tier cannot be assembled in a form the game accepts.
+    ///     The installer refuses such a plan before downloading tens of gigabytes.
     /// </summary>
     public bool IsFreshInstallUnsupported { get; set; }
+
+    /// <summary>
+    ///     Whether this plan represents a fresh installation (writing the full vendor bookkeeping set on commit).
+    /// </summary>
+    public bool IsFreshInstall { get; init; }
+
+    /// <summary>
+    ///     The <c>current_version</c> timestamp from the mini-pack manifest (written to <c>latest_engine_ver</c>).
+    /// </summary>
+    public string LatestEngineVersion { get; set; } = string.Empty;
+
+    /// <summary>
+    ///     The engine version string (e.g. <c>261120211740_e1149906e_s2-release</c>) for <c>gameversion</c>.
+    /// </summary>
+    public string EngineVersion { get; set; } = string.Empty;
+
+    /// <summary>
+    ///     The <c>pkgcheck</c> hash of <c>package_resource.info</c> announced by <c>md5_engine.txt</c>.
+    /// </summary>
+    public string PackageCheck { get; set; } = string.Empty;
+
+    /// <summary>
+    ///     Whether this fresh-install plan has resolved all required tier assemblies and vendor bookkeeping inputs
+    ///     (<c>Patch.mpkinfo</c>, clean <c>ResourceExA.patchinfo</c>, binary v4 <c>ResourceExA.mpkinfo</c>,
+    ///     <c>pkgversion</c>, <c>pkgcheck</c>, <c>latest_engine_ver</c>, and state files) verified on live S2
+    ///     (2026-12-06) to launch cleanly with zero re-downloads.
+    /// </summary>
+    public bool IsVendorLayoutVerified { get; set; }
 
     /// <summary>
     ///     The base tier work of a fresh installation, or <c>null</c> when the plan has none.
@@ -379,18 +408,26 @@ public sealed class NeteaseGamesDownloader
 
     private readonly HttpClient _httpClient;
     private readonly List<string> _contentRoots;
+    private readonly NeteaseGamesPerFileProgressTracker? _perFileTracker;
 
     /// <summary>
     ///     Creates a downloader.
     /// </summary>
     /// <param name="httpClient">The client used for the transfers.</param>
     /// <param name="contentRoots">The content roots to try, in order; the defaults are used when null.</param>
-    public NeteaseGamesDownloader(HttpClient httpClient, IEnumerable<string>? contentRoots = null)
+    /// <param name="perFileTracker">
+    ///     Optional serialized per-file progress tracker fed into Collapse's inner progress ring.
+    /// </param>
+    public NeteaseGamesDownloader(
+        HttpClient httpClient,
+        IEnumerable<string>? contentRoots = null,
+        NeteaseGamesPerFileProgressTracker? perFileTracker = null)
     {
         _httpClient = httpClient;
         _contentRoots = contentRoots is null
             ? [NeteaseGamesEndpoints.ContentHostUrl, .. NeteaseGamesContentEndpoints.ContentMirrorHosts.Select(h => "https://" + h + "/")]
             : [.. contentRoots];
+        _perFileTracker = perFileTracker;
     }
 
     /// <summary>Builds the candidate URLs for a content path.</summary>
@@ -437,6 +474,11 @@ public sealed class NeteaseGamesDownloader
             Directory.CreateDirectory(directory);
         }
 
+        using NeteaseGamesPerFileProgressTracker.TransferScope perFile =
+            _perFileTracker is not null && item.ExpectedSize > 0
+                ? _perFileTracker.Begin(item.ExpectedSize)
+                : default;
+
         long alreadyDownloaded = 0;
         if (File.Exists(item.StagedPath))
         {
@@ -462,6 +504,8 @@ public sealed class NeteaseGamesDownloader
                     SharedStatic.InstanceLogger?.LogInformation(
                         "[NeteaseGames] '{Path}' is already complete ({Size} bytes)", item.StagedPath, alreadyDownloaded);
                     progress?.Invoke(alreadyDownloaded);
+                    perFile.Update(alreadyDownloaded, force: true);
+                    perFile.MarkCompleted();
                     return true;
                 }
 
@@ -469,6 +513,8 @@ public sealed class NeteaseGamesDownloader
                 alreadyDownloaded = 0;
             }
         }
+
+        perFile.Update(alreadyDownloaded, force: true);
 
         Exception? lastError = null;
         foreach (Uri uri in BuildUris(item.RelativePath, item.Hosts, item.RequiresSignature))
@@ -493,10 +539,11 @@ public sealed class NeteaseGamesDownloader
 
                 try
                 {
-                    (bool ok, bool corrupt) = await DownloadFromAsync(uri, item, alreadyDownloaded, progress, token)
+                    (bool ok, bool corrupt) = await DownloadFromAsync(uri, item, alreadyDownloaded, progress, perFile, token)
                         .ConfigureAwait(false);
                     if (ok)
                     {
+                        perFile.MarkCompleted();
                         return true;
                     }
 
@@ -504,6 +551,7 @@ public sealed class NeteaseGamesDownloader
                     {
                         DeleteStaged(item);
                         alreadyDownloaded = 0;
+                        perFile.Update(0, force: true);
                     }
                 }
                 catch (OperationCanceledException)
@@ -585,6 +633,7 @@ public sealed class NeteaseGamesDownloader
         NeteaseGamesDownloadItem item,
         long alreadyDownloaded,
         Action<long>? progress,
+        NeteaseGamesPerFileProgressTracker.TransferScope perFile,
         CancellationToken token)
     {
         using HttpRequestMessage request = new(HttpMethod.Get, uri);
@@ -615,38 +664,64 @@ public sealed class NeteaseGamesDownloader
             return (false, false);
         }
 
+        // Strict HTTP 206 validation: if a CDN/proxy returned 206 without a matching Content-Range start offset,
+        // appending would silently corrupt the file. Reject as corrupt so the next attempt restarts cleanly from 0.
+        bool append = false;
+        if (alreadyDownloaded > 0 && response.StatusCode == HttpStatusCode.PartialContent)
+        {
+            ContentRangeHeaderValue? contentRange = response.Content.Headers.ContentRange;
+            if (contentRange?.From != alreadyDownloaded ||
+                (item.ExpectedSize > 0 && contentRange.Length is { } totalLen && totalLen != item.ExpectedSize))
+            {
+                SharedStatic.InstanceLogger?.LogWarning(
+                    "[NeteaseGames] Host returned mismatched HTTP 206 Content-Range '{Range}' for '{Path}' (requested offset {Offset}, expected size {Size}); restarting from 0",
+                    contentRange, item.RelativePath, alreadyDownloaded, item.ExpectedSize);
+                return (false, true);
+            }
+
+            append = true;
+        }
+
         // The server may ignore the range (200) - then the file has to be written from the beginning again.
-        bool append = alreadyDownloaded > 0 && response.StatusCode == HttpStatusCode.PartialContent;
         long written = append ? alreadyDownloaded : 0;
+        if (!append && alreadyDownloaded > 0)
+        {
+            perFile.Update(0, force: true);
+        }
 
         await using Stream source = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-        await using FileStream target = new(
+        await using (FileStream target = new(
             item.StagedPath,
             append ? FileMode.Append : FileMode.Create,
             FileAccess.Write,
             FileShare.None,
             bufferSize: BufferSize,
-            useAsync: true);
-
-        // The buffer is rented: a content package is up to 800 MB, and allocating a fresh megabyte per file
-        // (or per retry) puts avoidable pressure on the large object heap.
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
-        try
+            useAsync: true))
         {
-            int read;
-            while ((read = await source.ReadAsync(buffer.AsMemory(0, BufferSize), token).ConfigureAwait(false)) > 0)
+            // The buffer is rented: a content package is up to 800 MB, and allocating a fresh megabyte per file
+            // (or per retry) puts avoidable pressure on the large object heap.
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
+            nint speedLimiterContext = SpeedLimiterService.CreateServiceContext();
+            try
             {
-                await target.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
-                written += read;
-                progress?.Invoke(written);
+                int read;
+                while ((read = await source.ReadAsync(buffer.AsMemory(0, BufferSize), token).ConfigureAwait(false)) > 0)
+                {
+                    await target.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+                    written += read;
+                    progress?.Invoke(written);
+                    perFile.Update(written);
+                    await SpeedLimiterService.AddBytesOrWaitAsync(speedLimiterContext, read, token).ConfigureAwait(false);
+                }
             }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
+            finally
+            {
+                SpeedLimiterService.FreeServiceContext(speedLimiterContext);
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
 
-        await target.FlushAsync(token).ConfigureAwait(false);
+            await target.FlushAsync(token).ConfigureAwait(false);
+        }
 
         if (item.ExpectedSize > 0 && written != item.ExpectedSize)
         {

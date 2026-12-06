@@ -6,13 +6,9 @@ using Xunit;
 namespace Hi3Helper.NeteaseGames.Tests;
 
 /// <summary>
-///     The version records a fresh installation leaves behind.
-///     <para>
-///         This is the failure that cost a 66 GB download twice (measured 2026-10-26): the records were written only
-///         after the <b>whole</b> plan succeeded, so a failure on the last 7.9 MB side file left no
-///         <c>patchmd5</c> at all. The game then found no local record, assumed its base tier was missing and began
-///         re-downloading 60 GB that was already on disk.
-///     </para>
+///     The low-level version-record writer is retained for update/repair bookkeeping. Fresh installations no
+///     longer call it halfway through assembly: the version record is a single commit point after every object
+///     and the complete vendor state has been written and verified.
 /// </summary>
 public class InstallVersionRecordTests
 {

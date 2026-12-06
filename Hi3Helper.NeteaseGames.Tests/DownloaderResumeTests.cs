@@ -102,13 +102,13 @@ public class DownloaderResumeTests
         const long size = 4096;
         string dir = Scratch();
         string staged = Path.Combine(dir, "000337_shadercachelist_dx12.txt");
-        await File.WriteAllBytesAsync(staged, new byte[size]); // a complete copy of the object
+        await File.WriteAllBytesAsync(staged, new byte[size], TestContext.Current.CancellationToken); // a complete copy of the object
 
         EdgeHandler handler = new(size);
         using HttpClient http = new(handler);
         NeteaseGamesDownloader downloader = new(http);
 
-        bool ok = await downloader.DownloadAsync(Item(staged, expectedSize: 0), null, CancellationToken.None);
+        bool ok = await downloader.DownloadAsync(Item(staged, expectedSize: 0), null, TestContext.Current.CancellationToken);
 
         Assert.True(ok);
         // The first request must not carry a range at all: the staged copy was dropped up front.
@@ -128,13 +128,13 @@ public class DownloaderResumeTests
         string staged = Path.Combine(dir, "obj.bin");
 
         // A staged file longer than the object forces the first request to be a resume that the edge refuses.
-        await File.WriteAllBytesAsync(staged, new byte[size * 2]);
+        await File.WriteAllBytesAsync(staged, new byte[size * 2], TestContext.Current.CancellationToken);
 
         EdgeHandler handler = new(size);
         using HttpClient http = new(handler);
         NeteaseGamesDownloader downloader = new(http);
 
-        bool ok = await downloader.DownloadAsync(Item(staged, expectedSize: size), null, CancellationToken.None);
+        bool ok = await downloader.DownloadAsync(Item(staged, expectedSize: size), null, TestContext.Current.CancellationToken);
 
         Assert.True(ok);
         Assert.Equal(size, new FileInfo(staged).Length);
@@ -147,13 +147,13 @@ public class DownloaderResumeTests
         const long size = 4096;
         string dir = Scratch();
         string staged = Path.Combine(dir, "obj.bin");
-        await File.WriteAllBytesAsync(staged, new byte[1024]);
+        await File.WriteAllBytesAsync(staged, new byte[1024], TestContext.Current.CancellationToken);
 
         EdgeHandler handler = new(size);
         using HttpClient http = new(handler);
         NeteaseGamesDownloader downloader = new(http);
 
-        bool ok = await downloader.DownloadAsync(Item(staged, expectedSize: size), null, CancellationToken.None);
+        bool ok = await downloader.DownloadAsync(Item(staged, expectedSize: size), null, TestContext.Current.CancellationToken);
 
         Assert.True(ok);
         Assert.Equal(1024, handler.LastRangeStart);

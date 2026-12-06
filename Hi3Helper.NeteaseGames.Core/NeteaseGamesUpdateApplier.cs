@@ -48,7 +48,8 @@ public static class NeteaseGamesUpdateApplier
         NeteaseGamesDownloader downloader,
         Action<long>? progress,
         CancellationToken token,
-        Action? completed = null)
+        Action? completed = null,
+        int parallelism = NeteaseGamesDownloader.DefaultParallelism)
     {
         ArgumentNullException.ThrowIfNull(httpClient);
         ArgumentNullException.ThrowIfNull(plan);
@@ -65,7 +66,8 @@ public static class NeteaseGamesUpdateApplier
         // Download everything first. A failure here leaves the installation untouched. The transfers are
         // overlapped: a fresh installation is tens of gigabytes and a serial loop would take much longer.
         IReadOnlyList<NeteaseGamesDownloadItem> failed = await downloader
-            .DownloadAllAsync(plan.Items, NeteaseGamesDownloader.DefaultParallelism, progress, token, completed)
+            .DownloadAllAsync(plan.Items, Math.Clamp(parallelism, 1, NeteaseGamesGameSettingsStore.MaxParallelism),
+                progress, token, completed)
             .ConfigureAwait(false);
 
         if (failed.Count > 0)
@@ -195,19 +197,33 @@ public static class NeteaseGamesUpdateApplier
         // manifest the plugin can read announces that counter, so the plan leaves it 0 and this is a no-op - which
         // is the point: overwriting a real vendor value with the patch version (what an earlier revision did:
         // 6,521,279 -> 6,593,596) breaks the official launcher's bookkeeping.
-        if (plan.PackageVersion > 0)
+        if (plan.IsFreshInstall)
         {
-            NeteaseGamesLocalState.WritePackageVersionIfKnown(patchDirectory, plan.PackageVersion);
+            NeteaseGamesLocalState.WriteFreshInstallBookkeeping(
+                gameDirectory,
+                plan.PatchVersion,
+                plan.LauncherRecord,
+                plan.LatestEngineVersion,
+                plan.EngineVersion,
+                plan.PackageVersion,
+                plan.PackageCheck);
         }
-
-        if (plan.PatchVersion > 0)
+        else
         {
-            // The official launcher does not look at `pkgversion`: its record is `patchmd5_*.txt`, a verbatim
-            // copy of the remote OB_patchmd5 whose fourth line carries the installed @private_res_version@.
-            // Leaving that file at the previous version made the launcher (and our own reader) believe the update
-            // had not happened. It is rewritten from the manifest that was just installed.
-            NeteaseGamesLocalState.WriteLauncherRecord(patchDirectory, plan.PatchVersion, plan.LauncherRecord,
-                gameDirectory);
+            if (plan.PackageVersion > 0)
+            {
+                NeteaseGamesLocalState.WritePackageVersionIfKnown(patchDirectory, plan.PackageVersion);
+            }
+
+            if (plan.PatchVersion > 0)
+            {
+                // The official launcher does not look at `pkgversion`: its record is `patchmd5_*.txt`, a verbatim
+                // copy of the remote OB_patchmd5 whose fourth line carries the installed @private_res_version@.
+                // Leaving that file at the previous version made the launcher (and our own reader) believe the update
+                // had not happened. It is rewritten from the manifest that was just installed.
+                NeteaseGamesLocalState.WriteLauncherRecord(patchDirectory, plan.PatchVersion, plan.LauncherRecord,
+                    gameDirectory);
+            }
         }
 
         plan.CleanStaging();

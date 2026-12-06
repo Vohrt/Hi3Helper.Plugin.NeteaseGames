@@ -5,6 +5,7 @@ using System.Runtime.InteropServices.Marshalling;
 using System.Threading;
 using System.Threading.Tasks;
 using Hi3Helper.NeteaseGames.Core;
+using Hi3Helper.NeteaseGames.Core.Localization;
 using Hi3Helper.NeteaseGames.Core.Management;
 using Hi3Helper.NeteaseGames.Core.Management.Api;
 using Hi3Helper.Plugin.Core;
@@ -26,7 +27,7 @@ namespace Hi3Helper.Plugin.SoR.Management.PresetConfig;
 [GeneratedComClass]
 public partial class SeaOfRemnantsCnPresetConfig : PluginPresetConfigBase
 {
-    private readonly NeteaseGamesGameManager _gameManager = new();
+    private readonly NeteaseGamesGameManager _gameManager = new("SeaOfRemnants");
     private readonly NeteaseGamesGameInstaller _gameInstaller;
     private readonly NeteaseGamesLauncherApiMedia _launcherApiMedia;
     private readonly NeteaseGamesLauncherApiNews _launcherApiNews;
@@ -34,7 +35,7 @@ public partial class SeaOfRemnantsCnPresetConfig : PluginPresetConfigBase
     public SeaOfRemnantsCnPresetConfig()
     {
         _gameInstaller = new NeteaseGamesGameInstaller(_gameManager);
-        _launcherApiMedia = new NeteaseGamesLauncherApiMedia(GetGamePath);
+        _launcherApiMedia = new NeteaseGamesLauncherApiMedia(GetGamePath, _gameManager.ProfileKey);
         _launcherApiNews = new NeteaseGamesLauncherApiNews(GetGamePath);
     }
 
@@ -46,7 +47,7 @@ public partial class SeaOfRemnantsCnPresetConfig : PluginPresetConfigBase
 
     #region Metadata
 
-    public override string? GameName => "遗忘之海";
+    public override string? GameName => "Sea of Remnants";
 
     public override string GameExecutableName => NeteaseGamesPaths.GameExecutableRelativePath;
 
@@ -81,11 +82,11 @@ public partial class SeaOfRemnantsCnPresetConfig : PluginPresetConfigBase
 
     public override string ProfileName => "SeaOfRemnants";
 
-    public override string ZoneDescription => "NetEase · 中国大陆";
+    public override string ZoneDescription => NeteaseGamesLocalization.Get("SoR.ZoneDesc");
 
-    public override string ZoneName => "中国大陆";
+    public override string ZoneName => "Mainland China";
 
-    public override string ZoneFullName => "遗忘之海 (中国大陆)";
+    public override string ZoneFullName => NeteaseGamesLocalization.Get("SoR.ZoneFullName.CN");
 
     public override string ZoneLogoUrl => NeteaseGamesEndpoints.NoticeImageBaseUrl + "095541248827.png";
 
@@ -162,11 +163,9 @@ public partial class SeaOfRemnantsCnPresetConfig : PluginPresetConfigBase
             }
         }
 
-        // The manager bounds this call itself (the host awaits this hook while the launcher UI loads).
-        if (!string.IsNullOrEmpty(GetGamePath()))
-        {
-            await _gameManager.InitAsyncInternal(token).ConfigureAwait(false);
-        }
+        // Prime the remote version even before the game is installed so fresh-install UI can report the live
+        // remote version immediately. The manager bounds this call itself (4.5s).
+        await _gameManager.InitAsyncInternal(token).ConfigureAwait(false);
 
         return 0;
     }

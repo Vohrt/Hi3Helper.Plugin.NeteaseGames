@@ -81,7 +81,9 @@ public static class NeteaseGamesBaseIndexWriter
     /// <param name="ShardId">The shard the resource lives in (0 for a placeholder).</param>
     /// <param name="Offset">The offset inside the shard (0 for a placeholder).</param>
     /// <param name="Hash">The 64 bit content hash.</param>
-    public readonly record struct Row(string Path, uint Size, ushort ShardId, uint Offset, ulong Hash);
+    /// <param name="IsDirectory">Whether the row is a directory entry (<c>value[18] = 1</c>).</param>
+    public readonly record struct Row(string Path, uint Size, ushort ShardId, uint Offset, ulong Hash,
+        bool IsDirectory = false);
 
     /// <summary>
     ///     Obfuscates (or de-obfuscates) one string column value.
@@ -99,13 +101,14 @@ public static class NeteaseGamesBaseIndexWriter
         return result;
     }
 
-    /// <summary>Builds the 28 byte <c>value</c> blob of a row.</summary>
-    public static byte[] BuildValue(uint size, ushort shardId, uint offset, ulong hash)
+    /// <summary>Builds the 28 byte <c>value</c> blob of a row (<c>&lt;QHQBBQ</c>).</summary>
+    public static byte[] BuildValue(uint size, ushort shardId, uint offset, ulong hash, bool isDirectory = false)
     {
         byte[] value = new byte[ValueSize];
         BinaryPrimitives.WriteUInt32LittleEndian(value.AsSpan(0), size);
         BinaryPrimitives.WriteUInt16LittleEndian(value.AsSpan(8), shardId);
         BinaryPrimitives.WriteUInt64LittleEndian(value.AsSpan(10), hash);
+        value[18] = isDirectory ? (byte)1 : (byte)0;
         BinaryPrimitives.WriteUInt32LittleEndian(value.AsSpan(20), offset);
         return value;
     }
@@ -134,7 +137,7 @@ public static class NeteaseGamesBaseIndexWriter
         foreach (Row row in rows)
         {
             dataEntries.Add(new Entry(Obfuscate(Encoding.UTF8.GetBytes(row.Path)),
-                BuildValue(row.Size, row.ShardId, row.Offset, row.Hash)));
+                BuildValue(row.Size, row.ShardId, row.Offset, row.Hash, row.IsDirectory)));
         }
 
         SqliteFileBuilder builder = new(stream);

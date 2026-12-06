@@ -86,33 +86,35 @@ public sealed class NeteaseGamesLoginState
         !string.IsNullOrEmpty(AccessToken) && !string.IsNullOrEmpty(RefreshToken);
 
     /// <summary>
-    ///     Builds the login JSON that the game parses.
+    ///     Builds the login JSON that the game parses (AOT / reflection-free safe).
     /// </summary>
     public string BuildLoginJson()
     {
-        Dictionary<string, object?> root = new()
+        using MemoryStream ms = new();
+        using (Utf8JsonWriter writer = new(ms))
         {
-            ["oauth2"] = new Dictionary<string, string?>
-            {
-                ["access_token"] = AccessToken,
-                ["refresh_token"] = RefreshToken
-            },
-            ["id_token"] = IdToken,
-            ["jwttoken"] = IdToken,
-            ["username"] = UserName,
-            ["chl_sdk_json"] = ChlSdkJson,
-            ["aas_version"] = AasVersion,
-            ["gas_token"] = GasToken,
-            ["sdk_token"] = SdkToken,
-            ["sdkuid"] = SdkUid,
-            ["aid"] = Aid,
-            ["sessionid"] = SessionId,
-            ["deviceid"] = DeviceId,
-            ["sdk_version"] = SdkVersion,
-            ["extra"] = Extra
-        };
+            writer.WriteStartObject();
+            writer.WriteStartObject("oauth2");
+            WriteNullableString(writer, "access_token", AccessToken);
+            WriteNullableString(writer, "refresh_token", RefreshToken);
+            writer.WriteEndObject();
+            WriteNullableString(writer, "id_token", IdToken);
+            WriteNullableString(writer, "jwttoken", IdToken);
+            WriteNullableString(writer, "username", UserName);
+            WriteNullableString(writer, "chl_sdk_json", ChlSdkJson);
+            WriteNullableString(writer, "aas_version", AasVersion);
+            WriteNullableString(writer, "gas_token", GasToken);
+            WriteNullableString(writer, "sdk_token", SdkToken);
+            WriteNullableString(writer, "sdkuid", SdkUid);
+            WriteNullableString(writer, "aid", Aid);
+            WriteNullableString(writer, "sessionid", SessionId);
+            WriteNullableString(writer, "deviceid", DeviceId);
+            WriteNullableString(writer, "sdk_version", SdkVersion);
+            WriteNullableString(writer, "extra", Extra);
+            writer.WriteEndObject();
+        }
 
-        return JsonSerializer.Serialize(root);
+        return Encoding.UTF8.GetString(ms.ToArray());
     }
 
     /// <summary>
@@ -223,32 +225,42 @@ public sealed class NeteaseGamesLoginState
             Directory.CreateDirectory(directory);
         }
 
-        Dictionary<string, string?> root = new()
+        using MemoryStream ms = new();
+        using (Utf8JsonWriter writer = new(ms))
         {
-            ["access_token"] = AccessToken,
-            ["refresh_token"] = RefreshToken,
-            ["id_token"] = IdToken,
-            ["username"] = UserName,
-            ["chl_sdk_json"] = ChlSdkJson,
-            ["aas_version"] = AasVersion,
-            ["gas_token"] = GasToken,
-            ["sdk_token"] = SdkToken,
-            ["sdkuid"] = SdkUid,
-            ["aid"] = Aid,
-            ["sessionid"] = SessionId,
-            ["deviceid"] = DeviceId,
-            ["sdk_version"] = SdkVersion,
-            ["extra"] = Extra
-        };
+            writer.WriteStartObject();
+            WriteNullableString(writer, "access_token", AccessToken);
+            WriteNullableString(writer, "refresh_token", RefreshToken);
+            WriteNullableString(writer, "id_token", IdToken);
+            WriteNullableString(writer, "username", UserName);
+            WriteNullableString(writer, "chl_sdk_json", ChlSdkJson);
+            WriteNullableString(writer, "aas_version", AasVersion);
+            WriteNullableString(writer, "gas_token", GasToken);
+            WriteNullableString(writer, "sdk_token", SdkToken);
+            WriteNullableString(writer, "sdkuid", SdkUid);
+            WriteNullableString(writer, "aid", Aid);
+            WriteNullableString(writer, "sessionid", SessionId);
+            WriteNullableString(writer, "deviceid", DeviceId);
+            WriteNullableString(writer, "sdk_version", SdkVersion);
+            WriteNullableString(writer, "extra", Extra);
+            writer.WriteEndObject();
+        }
 
-        string json = JsonSerializer.Serialize(root);
-        byte[] plain = Encoding.UTF8.GetBytes(json);
+        byte[] plain = ms.ToArray();
         byte[] protectedBytes = ProtectedData.Protect(plain, optionalEntropy: null,
             DataProtectionScope.CurrentUser);
 
         string temporary = path + ".tmp";
         File.WriteAllBytes(temporary, protectedBytes);
         File.Move(temporary, path, overwrite: true);
+    }
+
+    private static void WriteNullableString(Utf8JsonWriter writer, string propertyName, string? value)
+    {
+        if (value is null)
+            writer.WriteNull(propertyName);
+        else
+            writer.WriteString(propertyName, value);
     }
     private static string? GetString(JsonElement element, string name)
         => element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String

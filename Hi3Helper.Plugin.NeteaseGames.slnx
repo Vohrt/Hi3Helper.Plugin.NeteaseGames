@@ -1,5 +1,23 @@
 <Solution>
-  <Project Path="Hi3Helper.NeteaseGames.Core/Hi3Helper.NeteaseGames.Core.csproj" />
-  <Project Path="Hi3Helper.Plugin.SoR/Hi3Helper.Plugin.SoR.csproj" />
-  <Project Path="Hi3Helper.NeteaseGames.Tests/Hi3Helper.NeteaseGames.Tests.csproj" />
+  <Configurations>
+    <BuildType Name="Debug" />
+    <BuildType Name="DebugNoReflection" />
+    <BuildType Name="Release" />
+    <BuildType Name="ReleaseNoReflection" />
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="Hi3Helper.Plugin.Core/Hi3Helper.Plugin.Core.csproj">
+    <Platform Project="x64" />
+  </Project>
+  <Project Path="Hi3Helper.NeteaseGames.Core/Hi3Helper.NeteaseGames.Core.csproj">
+    <Platform Project="x64" />
+  </Project>
+  <Project Path="Hi3Helper.Plugin.SoR/Hi3Helper.Plugin.SoR.csproj">
+    <Platform Project="x64" />
+  </Project>
+  <Project Path="Hi3Helper.NeteaseGames.Tests/Hi3Helper.NeteaseGames.Tests.csproj">
+    <BuildType Solution="DebugNoReflection|*" Project="Debug" />
+    <BuildType Solution="ReleaseNoReflection|*" Project="Release" />
+    <Platform Project="x64" />
+  </Project>
 </Solution>

@@ -2,16 +2,31 @@
 
 Collapse Launcher 的网易游戏插件：**一个 Core + 每游戏一个薄 preset**。
 
-协议细节与实测证据见 **`docs/PROTOCOL-VERIFIED.md`**（唯一参考，只写实测结论）。改协议相关代码前必读。
+> ✅ **2026-12-06 状态更新（全新安装已真机打通）**：
+> 2026-11-28 两轮空目录实验已证实官方接受多种不同物理分卷布局；2026-12-06 进一步定位并修复了
+> 导致此前首启重下 ~4 GB 着色器的四个真实代码缺陷（与分卷顺序无关）：
+> 1. 补齐二进制 v4 `LocalData\Patch\ResourceExA.mpkinfo`（`NeteaseGamesBinaryMpkInfo`）；
+> 2. 移除 `ResourceExA.patchinfo` 中指向不存在 `info1` 的错误 `meta["status"] = {"suffix": 1}`；
+> 3. 补齐 SQLite 目录行 `INFO_ISDIR`（`value[18] = 1`）；
+> 4. 从引擎载荷确定性写入全套厂商记账（`pkgversion` ← `Resources.mpkinfo`/`dump.config`、
+>    `pkgcheck` ← `Engine\md5_engine.txt` 的 `package_resource.info.1` 哈希、`latest_engine_ver` ← `mini_pack.json`，
+>    以及 `fenbao_mode` / `patch_info` / `dxmode` / `cur_driver` / `gameversion` / 双份 `versiondata.json`）。
+> 线上 S2（`6929327`）144/12 插件式分卷直启 `ywzh.exe` 验收：**0 个损坏标记、`tmp_file` 峰值 0 B、
+> 索引与 MD5 零改动、直进登录与公告界面**；详见 `docs/FRESH-INSTALL-VERIFIED-2026-12-06.md`。
+> `NeteaseGamesGameInstaller.CanCommitFreshInstall` 与 `ValidateInstalledState` 作为前置/提交双门禁继续保留。
 
 ## 结构
 
 | 路径 | 作用 |
 |---|---|
-| `Hi3Helper.NeteaseGames.Core/` | 协议层：清单解析、URL 签名、下载、落盘、启动、媒体 |
-| `Hi3Helper.Plugin.SoR/` | 薄插件：Sea of Remnants（程序集 `SoR.dll`） |
-| `Hi3Helper.NeteaseGames.Tests/` | 纯函数单测 |
-| `Hi3Helper.Plugin.Core/` | Collapse 上游 ABI 子模块（指针随改动提交） |
+| `Hi3Helper.NeteaseGames.Core/` | 协议层与核心服务（`.NET 11`）：清单解析、URL 签名、下载/限速/单槽位进度、目录锁与空间预检、分卷装配、直启、媒体、设置页、5 语本地化、完整性校验 |
+| `Hi3Helper.Plugin.SoR/` | 薄插件：Sea of Remnants（程序集 `SoR.dll`，支持 6 套 `.NET 11` AOT 发布配置） |
+| `Hi3Helper.NeteaseGames.Tests/` | xUnit v3 单元测试套件 |
+| `Hi3Helper.Plugin.Core/` | Collapse 上游 ABI 子模块（`v0.1.7.0` @ `3a0b77d`，`.NET 11`，**只读**） |
+| `Directory.Build.targets` | 防止全局 `Version*` 泄漏覆盖 `PluginStandardVersion`，按 `/p:PluginVersion=...` 生成 `PluginVersion.g.cs` |
+| `CompileAOTAndShip.bat` | 本地一键 NativeAOT 发布 + `tools\Indexer.exe` + 双门禁脚本 |
+| `scripts/Test-NeteaseGames*.ps1` | PE32+ 无 CLR 头包门禁 + 真实 COM vtable ABI 冒烟脚本（含 5 语切换、设置页、完整性导出） |
+| `tools/Indexer.exe` | 官方 `CollapseLauncher/PluginPackerAndIndexer` v1.3.0（`.NET 11`） |
 
 ## 硬约束
 
@@ -118,16 +133,32 @@ Engine\Binaries\Win64Release\ywzh.exe --start=Python --use-pso-precache=1 --pyth
 - exe 是 `requireAdministrator` ⇒ 必须 `UseShellExecute + runas`
 - 游戏会另起 `ywzh_.exe` ⇒ 跟踪两个名字
 
-## 构建
+## 构建与门禁
 
-```bat
+```powershell
+# 1. 全配置托管编译检查（三套配置均应 0 错误 0 警告）
 dotnet build Hi3Helper.Plugin.NeteaseGames.slnx -c Debug
-dotnet publish Hi3Helper.Plugin.SoR\Hi3Helper.Plugin.SoR.csproj -c Release -r win-x64 /p:PublishProfile=ReleasePublish-O2
-tools\Indexer.exe Hi3Helper.Plugin.SoR\publish\Release
+dotnet build Hi3Helper.Plugin.NeteaseGames.slnx -c Release
+dotnet build Hi3Helper.Plugin.NeteaseGames.slnx -c ReleaseNoReflection
+
+# 2. 单元测试
+dotnet build Hi3Helper.NeteaseGames.Tests\Hi3Helper.NeteaseGames.Tests.csproj -c Release -p:Platform=x64
+dotnet exec Hi3Helper.NeteaseGames.Tests\bin\x64\Release\net11.0\win-x64\Hi3Helper.NeteaseGames.Tests.dll
+
+# 3. 手动 NativeAOT 发布（务必使用 /p:PluginVersion=...，切勿传全局 /p:Version=... 或 --no-restore）
+dotnet publish Hi3Helper.Plugin.SoR\Hi3Helper.Plugin.SoR.csproj -c Release -r win-x64 /p:PublishProfile=ReleasePublish-O2 /p:PluginVersion=1.1.0
+.\tools\Indexer.exe Hi3Helper.Plugin.SoR\publish\Release
+
+# 4. 包内容与原生 COM ABI 双门禁
+.\scripts\Test-NeteaseGamesPackage.ps1 -PublishDir Hi3Helper.Plugin.SoR\publish\Release -Game SoR -ExpectedPluginVersion 1.1.0
+.\scripts\Test-NeteaseGamesNativePlugin.ps1 -DllPath Hi3Helper.Plugin.SoR\publish\Release\SoR.dll -Game SoR -ExpectedPluginVersion 1.1.0
 ```
 
-- **不要**加 `--no-restore`（AOT 会静默降级成 IL）。
-- publish 目录不应有 `*.pdb`。
+- **绝不可传全局 `/p:Version=...`**：否则会覆盖子模块 `Hi3Helper.Plugin.Core` 的 `AssemblyVersion` 破坏 `PluginStandardVersion` (`0.1.7.0`)；务必使用 `/p:PluginVersion=...`。
+- **绝不可加 `--no-restore`**（NativeAOT 会静默降级成 ~497 KB 托管 IL DLL）。
+- **区服键不可本地化**：`GameName`（`"Sea of Remnants"`）、`ZoneName`（`"Mainland China"`，由宿主 `_GameClientRegions` 自动翻译）、`ProfileName`（`"SeaOfRemnants"`）保持语言无关常量；仅动态本地化 `ZoneFullName`、`ZoneDescription`、`GetPluginName`、`GetPluginDescription`、`GameSettingsPage` 及错误文案。
+- **单槽位逐文件进度**：多文件/多分卷并发下载一律经由 `NeteaseGamesPerFileProgressTracker` 锁定单一焦点上报 `InvokePerFileProgress`，禁止并发线程直接互相覆盖。
+- publish 目录不应有 `*.pdb`（非 Debug 配置在索引前自动剥离）。
 
 ## 待完成 / 已知边界
 

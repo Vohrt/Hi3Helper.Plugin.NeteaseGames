@@ -191,16 +191,16 @@ public class PackageIndexTests
         try
         {
             string plain = Path.Combine(directory, "plain.mpkinfo");
-            await File.WriteAllBytesAsync(plain, payload);
+            await File.WriteAllBytesAsync(plain, payload, TestContext.Current.CancellationToken);
             NeteaseGamesPackageIndex? fromPlain =
-                await NeteaseGamesGameInstaller.ReadPackageIndexAsync(plain, CancellationToken.None);
+                await NeteaseGamesGameInstaller.ReadPackageIndexAsync(plain, TestContext.Current.CancellationToken);
             Assert.NotNull(fromPlain);
             Assert.Single(fromPlain!.Entries);
 
             string wrapped = Path.Combine(directory, "wrapped.mpkinfo");
-            await File.WriteAllBytesAsync(wrapped, NeteaseGamesCrypto.EncryptHexEnvelope(payload));
+            await File.WriteAllBytesAsync(wrapped, NeteaseGamesCrypto.EncryptHexEnvelope(payload), TestContext.Current.CancellationToken);
             NeteaseGamesPackageIndex? fromWrapped =
-                await NeteaseGamesGameInstaller.ReadPackageIndexAsync(wrapped, CancellationToken.None);
+                await NeteaseGamesGameInstaller.ReadPackageIndexAsync(wrapped, TestContext.Current.CancellationToken);
             Assert.NotNull(fromWrapped);
             Assert.Single(fromWrapped!.Entries);
         }

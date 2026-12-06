@@ -6,6 +6,7 @@ using System.Net.Http;
 using System.Runtime.InteropServices.Marshalling;
 using System.Threading;
 using System.Threading.Tasks;
+using Hi3Helper.NeteaseGames.Core.Localization;
 using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.Core.Management;
 using Hi3Helper.Plugin.Core.Utility;
@@ -67,6 +68,7 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
 
     private readonly NeteaseGamesGameManager? _manager;
     private readonly HttpClient _httpClient;
+    private readonly NeteaseGamesPerFileProgressTracker _perFileTracker = new();
     private NeteaseGamesDownloadPlan? _cachedPlan;
 
     /// <summary>
@@ -186,17 +188,91 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
                 $"'{gamePath}' is not a NetEase game installation, refusing to delete it.");
         }
 
-        Directory.Delete(gamePath, recursive: true);
+        using FileStream dirLock = NeteaseGamesDownloadSpace.AcquireDirectoryLock(gamePath);
+
+        if (NeteaseGamesGameLauncher.IsRunning(gamePath))
+        {
+            throw new NeteaseGamesBusyException(NeteaseGamesLocalization.Get("Error.GameRunning"));
+        }
+
+        RemoveManagedObjects(gamePath);
         return Task.CompletedTask;
     }
 
-    private async Task RunAsync(
+    /// <summary>
+    ///     Deletes only objects this plugin manages. The installation root may be shared with the official
+    ///     launcher or contain unrelated user files, so a recursive delete of the whole root is never safe.
+    /// </summary>
+    /// <param name="gamePath">The validated installation root.</param>
+    public static void RemoveManagedObjects(string gamePath)
+    {
+        string[] directories =
+        [
+            "Engine",
+            Path.Combine("LocalData", "Patch"),
+            Path.Combine("LocalData", "Cache"),
+            Path.Combine("LocalData", "NBSLocalData"),
+            Path.Combine("Documents", "notice"),
+            Path.Combine("Documents", "perf_config"),
+            Path.Combine("Documents", "hotfix_cache")
+        ];
+
+        foreach (string relative in directories)
+        {
+            string path = Path.Combine(gamePath, relative);
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+
+        foreach (string name in Directory.EnumerateFiles(gamePath))
+        {
+            string fileName = Path.GetFileName(name);
+            if (fileName.EndsWith(".mpk", StringComparison.OrdinalIgnoreCase) ||
+                fileName.EndsWith(".mpkinfo", StringComparison.OrdinalIgnoreCase) ||
+                fileName.EndsWith(".info", StringComparison.OrdinalIgnoreCase))
+            {
+                File.Delete(name);
+            }
+        }
+
+        string[] stateFiles =
+        [
+            Path.Combine("Documents", "versiondata.json"),
+            Path.Combine("Documents", "devicedata.json"),
+            Path.Combine("Documents", "pc_device_limit_info.json"),
+            Path.Combine("LocalData", "check_publish.temp"),
+            Path.Combine("LocalData", "check_publish.txt")
+        ];
+
+        foreach (string relative in stateFiles)
+        {
+            string path = Path.Combine(gamePath, relative);
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+    }
+
+    internal Task RunAsync(
         InstallProgressDelegate? progressDelegate,
         InstallProgressStateDelegate? progressStateDelegate,
         NeteaseGamesPlanMode mode,
-        CancellationToken token)
+        CancellationToken token,
+        bool lockHeld = false)
+        => RunInternalAsync(progressDelegate, progressStateDelegate, mode, token, lockHeld);
+
+    private async Task RunInternalAsync(
+        InstallProgressDelegate? progressDelegate,
+        InstallProgressStateDelegate? progressStateDelegate,
+        NeteaseGamesPlanMode mode,
+        CancellationToken token,
+        bool lockHeld)
     {
         string gamePath = EnsureAndGetGamePath();
+        using FileStream? dirLock = lockHeld ? null : NeteaseGamesDownloadSpace.AcquireDirectoryLock(gamePath);
         progressStateDelegate?.Invoke(InstallProgressState.Preparing);
 
         NeteaseGamesGameManager? manager = _manager;
@@ -222,15 +298,23 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
                 "Check the network connection and try again.");
         }
 
-        // A fresh installation needs both tiers assembled from their chunk pools (big_common / big_shader). The flag
-        // is only set when neither pool manifest could be fetched, so it means "the plan is incomplete", not
-        // "installing is unsupported".
-        if (plan.IsFreshInstallUnsupported)
+        // A fresh installation must have every required manifest, both tier assemblies, and the engine bookkeeping
+        // tokens (pkgcheck / latest_engine_ver) resolved before downloading ~80 GB.
+        if (plan.IsFreshInstallUnsupported || (mode == NeteaseGamesPlanMode.Install && !plan.IsVendorLayoutVerified))
         {
-            SharedStatic.InstanceLogger?.LogWarning("[NeteaseGames] Fresh install still unsupported");
+            const string reason = "Required fresh-install manifests or engine bookkeeping inputs are incomplete";
+            SharedStatic.InstanceLogger?.LogError("[NeteaseGames] Refusing fresh install: {Reason}", reason);
             throw new NotSupportedException(
-                "The installation cannot be planned: neither base tier manifest could be fetched. Check the " +
-                "network connection and try again.");
+                $"Fresh installation could not be planned: {reason}. Check the network connection and try again, " +
+                "or use the official launcher for the initial installation.");
+        }
+
+        // Replacing shards while the client is reading them can corrupt an installation. Updates and repairs
+        // operate on an existing installation, so check before any download or assembly work begins.
+        if (mode is NeteaseGamesPlanMode.Update or NeteaseGamesPlanMode.Repair &&
+            NeteaseGamesGameLauncher.IsRunning(gamePath))
+        {
+            throw new NeteaseGamesBusyException(NeteaseGamesLocalization.Get("Error.GameRunning"));
         }
 
         // A round that really rewrites the base tier cannot be finished by the plugin. `@bigpatchopen@` alone is
@@ -253,6 +337,9 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
             return;
         }
 
+        int parallelism = NeteaseGamesGameSettingsStore.GetFor(manager.ProfileKey).GetSnapshot().DownloadParallelism;
+        NeteaseGamesDownloadSpace.EnsureSufficientDiskSpace(gamePath, plan, parallelism);
+
         progressStateDelegate?.Invoke(InstallProgressState.Download);
 
         long totalBytes = plan.TotalSize;
@@ -274,112 +361,126 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
         // Report the initial state right away so the host does not show a frozen "0 / N" badge.
         progress.Report();
 
-        NeteaseGamesDownloader downloader = new(_httpClient);
-
-        // The base tier of a fresh installation is written first: it is 64 GB of shard files that the delta tier
-        // has to sit on top of. Assembling it here (rather than as plan items) is what lets a chunk be downloaded
-        // once and appended at its layout offset instead of being materialised as a temporary file per chunk.
-        if (plan.BaseAssembly is { Steps.Count: > 0 } assembly)
+        _perFileTracker.Reset();
+        NeteaseGamesDownloader downloader = new(_httpClient, perFileTracker: _perFileTracker);
+        try
         {
-            string patchDirectory = Path.Combine(gamePath, NeteaseGamesPaths.PatchDirectoryRelativePath);
-            string baseStaging = Path.Combine(patchDirectory, BaseStagingDirectoryName);
-
-            SharedStatic.InstanceLogger?.LogInformation(
-                "[NeteaseGames] Assembling the base tier: {Chunks} chunks into {Shards} shards ({Size} bytes)",
-                assembly.Steps.Count, assembly.ShardCount, assembly.TotalSize);
-
-            string? failedChunk = await NeteaseGamesBaseAssembler.AssembleAsync(
-                assembly,
-                patchDirectory,
-                baseStaging,
-                downloader,
-                progress.AddDelta,
-                token).ConfigureAwait(false);
-
-
-            if (failedChunk is not null)
+            // The base tier of a fresh installation is written first: it is 64 GB of shard files that the delta tier
+            // has to sit on top of. Assembling it here (rather than as plan items) is what lets a chunk be downloaded
+            // once and appended at its layout offset instead of being materialised as a temporary file per chunk.
+            if (plan.BaseAssembly is { Steps.Count: > 0 } assembly)
             {
-                throw new IOException(
-                    $"The base tier could not be assembled ('{failedChunk}'). Run the installation again to " +
-                    "resume; the shards already written are kept.");
+                string patchDirectory = Path.Combine(gamePath, NeteaseGamesPaths.PatchDirectoryRelativePath);
+                string baseStaging = Path.Combine(patchDirectory, BaseStagingDirectoryName);
+
+                SharedStatic.InstanceLogger?.LogInformation(
+                    "[NeteaseGames] Assembling the base tier: {Chunks} chunks into {Shards} shards ({Size} bytes)",
+                    assembly.Steps.Count, assembly.ShardCount, assembly.TotalSize);
+
+                string? failedChunk = await NeteaseGamesBaseAssembler.AssembleAsync(
+                    assembly,
+                    patchDirectory,
+                    baseStaging,
+                    downloader,
+                    progress.AddDelta,
+                    token,
+                    parallelism: parallelism).ConfigureAwait(false);
+
+                if (failedChunk is not null)
+                {
+                    throw new IOException(
+                        $"The base tier could not be assembled ('{failedChunk}'). Run the installation again to " +
+                        "resume; the shards already written are kept.");
+                }
+
+                // The game reads a shard THROUGH the index, so the index has to describe the layout that was just
+                // produced - not the vendor's. Writing it is the step that makes the assembled bytes addressable.
+                WriteBaseIndex(patchDirectory, assembly, plan.ShaderCacheList, plan);
             }
 
-            // The game reads a shard THROUGH the index, so the index has to describe the layout that was just
-            // produced - not the vendor's. Writing it is the step that makes the assembled bytes addressable.
-            WriteBaseIndex(patchDirectory, assembly, plan.ShaderCacheList, plan);
-        }
-
-        // The shader tier is the second pool of shards (ResourceExA.mpk + ResourceExA1..16.mpk). It is not part of
-        // the patch list and has no public per-shard endpoint, so a fresh installation has to assemble it too;
-        // without it the game has no compiled shaders and the tier's index is missing entirely.
-        if (plan.ShaderAssembly is { Steps.Count: > 0 } shaderAssembly)
-        {
-            string patchDirectory = Path.Combine(gamePath, NeteaseGamesPaths.PatchDirectoryRelativePath);
-            string shaderStaging = Path.Combine(patchDirectory, BaseStagingDirectoryName);
-
-            SharedStatic.InstanceLogger?.LogInformation(
-                "[NeteaseGames] Assembling the shader tier: {Chunks} chunks into {Shards} shards ({Size} bytes)",
-                shaderAssembly.Steps.Count, shaderAssembly.ShardCount, shaderAssembly.AssemblySize);
-
-            string? failedChunk = await NeteaseGamesBaseAssembler.AssembleAsync(
-                shaderAssembly,
-                patchDirectory,
-                shaderStaging,
-                downloader,
-                progress.AddDelta,
-                token,
-                NeteaseGamesBaseLayoutPlanner.GetShaderShardFileName).ConfigureAwait(false);
-
-            if (failedChunk is not null)
+            // The shader tier is the second pool of shards (ResourceExA.mpk + ResourceExA1..16.mpk). It is not part of
+            // the patch list and has no public per-shard endpoint, so a fresh installation has to assemble it too;
+            // without it the game has no compiled shaders and the tier's index is missing entirely.
+            if (plan.ShaderAssembly is { Steps.Count: > 0 } shaderAssembly)
             {
-                throw new IOException(
-                    $"The shader tier could not be assembled ('{failedChunk}'). Run the installation again to " +
-                    "resume; the shards already written are kept.");
+                string patchDirectory = Path.Combine(gamePath, NeteaseGamesPaths.PatchDirectoryRelativePath);
+                string shaderStaging = Path.Combine(patchDirectory, BaseStagingDirectoryName);
+
+                SharedStatic.InstanceLogger?.LogInformation(
+                    "[NeteaseGames] Assembling the shader tier: {Chunks} chunks into {Shards} shards ({Size} bytes)",
+                    shaderAssembly.Steps.Count, shaderAssembly.ShardCount, shaderAssembly.AssemblySize);
+
+                string? failedChunk = await NeteaseGamesBaseAssembler.AssembleAsync(
+                    shaderAssembly,
+                    patchDirectory,
+                    shaderStaging,
+                    downloader,
+                    progress.AddDelta,
+                    token,
+                    NeteaseGamesBaseLayoutPlanner.GetShaderShardFileName,
+                    parallelism).ConfigureAwait(false);
+
+                if (failedChunk is not null)
+                {
+                    throw new IOException(
+                        $"The shader tier could not be assembled ('{failedChunk}'). Run the installation again to " +
+                        "resume; the shards already written are kept.");
+                }
+
+                WriteShaderIndex(patchDirectory, shaderAssembly, plan.ShaderCacheList);
             }
 
-            WriteShaderIndex(patchDirectory, shaderAssembly, plan.ShaderCacheList);
-        }
+            // Remove the empty base/shader chunk staging folder once both assemblies have succeeded.
+            if (plan.BaseAssembly is not null || plan.ShaderAssembly is not null)
+            {
+                string baseStaging = Path.Combine(gamePath, NeteaseGamesPaths.PatchDirectoryRelativePath,
+                    BaseStagingDirectoryName);
+                try
+                {
+                    if (Directory.Exists(baseStaging))
+                    {
+                        Directory.Delete(baseStaging, recursive: true);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    SharedStatic.InstanceLogger?.LogWarning(
+                        "[NeteaseGames] Could not remove base staging directory '{Path}': {Msg}", baseStaging, ex.Message);
+                }
+            }
 
-        // The two tiers - 66 GB of shards and their indexes - are on disk at this point, and they are the part a
-        // retry cannot cheaply redo. Record them now instead of waiting for the delta tier: when the run used to
-        // fail after the tiers but before the record (a single 7.9 MB side file, measured 2026-10-26), the game
-        // found no `patchmd5` on its next start, assumed the base tier was missing and began re-downloading 60 GB
-        // that was already there.
-        //
-        // The delta tier is applied below and writes the record again with the same patch version, so this is the
-        // earlier of two identical commits rather than a different value.
-        if (plan.BaseAssembly is { Steps.Count: > 0 } || plan.ShaderAssembly is { Steps.Count: > 0 })
-        {
-            string patchDirectory = Path.Combine(gamePath, NeteaseGamesPaths.PatchDirectoryRelativePath);
-            // The local patch list is not seeded here: it is one of the delta tier's own objects, so it only exists
-            // once ApplyAsync has moved it into place. See the second commit point there.
-            NeteaseGamesLocalState.WriteInstallVersionRecords(
-                patchDirectory,
-                plan.PatchVersion,
-                plan.LauncherRecord,
+            // The version record is the single commit point of the whole installation. Writing it immediately after
+            // the two assembled tiers (before the delta tier and its indexes were moved into place) reported an
+            // incomplete installation as current when a later object failed.
+            NeteaseGamesApplyResult result = await NeteaseGamesUpdateApplier.ApplyAsync(
+                _httpClient,
                 gamePath,
-                plan.PackageVersion);
+                plan,
+                downloader,
+                progress.SetAbsolute,
+                token,
+                progress.AddCompletedUnit,
+                parallelism).ConfigureAwait(false);
 
-            SharedStatic.InstanceLogger?.LogInformation(
-                "[NeteaseGames] Recorded the assembled tiers as version {Version}", plan.PatchVersion);
+            if (!result.IsSuccess)
+            {
+                throw new IOException(
+                    $"The patch could not be applied ('{result.FailedPath}'). The installation was left untouched.");
+            }
         }
-
-        NeteaseGamesApplyResult result = await NeteaseGamesUpdateApplier.ApplyAsync(
-            _httpClient,
-            gamePath,
-            plan,
-            downloader,
-            progress.SetAbsolute,
-            token,
-            progress.AddCompletedUnit).ConfigureAwait(false);
-
-        if (!result.IsSuccess)
+        finally
         {
-            throw new IOException(
-                $"The patch could not be applied ('{result.FailedPath}'). The installation was left untouched.");
+            _perFileTracker.Reset();
         }
 
         progressStateDelegate?.Invoke(InstallProgressState.Verify);
+
+        if (mode == NeteaseGamesPlanMode.Install)
+        {
+            // Fresh installs must produce the vendor's layout and its complete bookkeeping. A missing record
+            // or an uncheckpointed WAL makes the client start another repair pass on the next launch.
+            ValidateInstalledState(gamePath, plan.PatchVersion);
+        }
 
         // The base tier is not described by the patch list, but its own SQLite index knows how far each shard's
         // payload reaches. Reporting truncated base shards here keeps a run that cannot be completed from looking
@@ -402,6 +503,63 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
         // counted as 0), and a bar that stops at 99.99 % looks like a stuck run.
         progress.Complete();
         progressStateDelegate?.Invoke(InstallProgressState.Completed);
+    }
+
+    /// <summary>
+    ///     Verifies the commit records of a fresh installation before it is reported as complete.
+    /// </summary>
+    /// <param name="gamePath">The installation root.</param>
+    /// <param name="patchVersion">The patch version the plan installed.</param>
+    public static void ValidateInstalledState(string gamePath, long patchVersion)
+    {
+        string patchDirectory = Path.Combine(gamePath, NeteaseGamesPaths.PatchDirectoryRelativePath);
+        string[] requiredFiles =
+        [
+            NeteaseGamesPaths.PatchMd5FileName,
+            NeteaseGamesPaths.PatchListFileName,
+            NeteaseGamesContentEndpoints.ShaderCacheListFileName,
+            NeteaseGamesPaths.PackageVersionFileName,
+            NeteaseGamesPaths.GameVersionFileName,
+            NeteaseGamesPaths.PackageCheckFileName,
+            NeteaseGamesPaths.LatestEngineVersionFileName,
+            NeteaseGamesPaths.ShaderBinaryIndexFileName,
+            NeteaseGamesPaths.FenbaoModeFileName,
+            NeteaseGamesPaths.PatchInfoFileName,
+            NeteaseGamesPaths.DxModeFileName,
+            NeteaseGamesPaths.CurDriverFileName
+        ];
+
+        foreach (string name in requiredFiles)
+        {
+            if (!File.Exists(Path.Combine(patchDirectory, name)))
+            {
+                throw new IOException($"The fresh installation is incomplete: '{name}' was not written.");
+            }
+        }
+
+        string shaderBinaryPath = Path.Combine(patchDirectory, NeteaseGamesPaths.ShaderBinaryIndexFileName);
+        if (NeteaseGamesBinaryMpkInfo.Parse(File.ReadAllBytes(shaderBinaryPath)) is null)
+        {
+            throw new IOException(
+                $"The fresh installation is incomplete: '{NeteaseGamesPaths.ShaderBinaryIndexFileName}' failed v4 index/MD5 validation.");
+        }
+
+        foreach (string name in new[] { NeteaseGamesBaseIndex.FileName, ShaderIndexFileName })
+        {
+            string wal = Path.Combine(patchDirectory, name + "-wal");
+            if (File.Exists(wal) && new FileInfo(wal).Length > 0)
+            {
+                throw new IOException($"The fresh installation is incomplete: '{name}' has an uncheckpointed WAL.");
+            }
+        }
+
+        NeteaseGamesLocalState state = NeteaseGamesLocalState.Read(gamePath);
+        if (patchVersion > 0 && state.PatchVersion != patchVersion)
+        {
+            throw new IOException(
+                $"The fresh installation is incomplete: local patch version {state.PatchVersion} " +
+                $"does not match the installed version {patchVersion}.");
+        }
     }
 
     /// <summary>
@@ -452,23 +610,6 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
             return new NeteaseGamesDownloadPlan { StagingDirectory = stagingDirectory };
         }
 
-        NeteaseGamesDownloadPlan plan = new()
-        {
-            StagingDirectory = stagingDirectory,
-            // Both a delta update and a fresh installation record the PATCH version (line 3 of the remote manifest).
-            // A fresh installation used to leave it at 0, which made the first state query after the install answer
-            // "0.0.0" against the remote version - so the host immediately offered an update for the installation it
-            // had just finished, and the next run walked into the base tier gate (measured 2026-10-26 on a simulated
-            // post-install tree).
-            //
-            // `pkgversion` stays 0: it is the BASE PACKAGE version, a different counter, and this plan never rewrites
-            // the base tier. Writing the patch version there corrupted the launcher's record (measured: 6,521,279
-            // overwritten with 6,593,596).
-            PatchVersion = manager.RemotePatchVersion,
-            // The launcher's own record is rebuilt from this manifest once the update succeeded.
-            LauncherRecord = manager.RemotePatchManifestText
-        };
-
         // A fresh install has nothing to compare against; an update and a repair both use the local patch list
         // as the record of what the installation should contain.
         bool isFreshInstall = mode == NeteaseGamesPlanMode.Install;
@@ -476,6 +617,19 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
 
         // 1. The engine payload (mini pack): loose files below /loose_file/mini_pack_<version>/.
         NeteaseGamesMiniPackManifest? miniPack = manager.RemoteManifest;
+
+        NeteaseGamesDownloadPlan plan = new()
+        {
+            StagingDirectory = stagingDirectory,
+            IsFreshInstall = isFreshInstall,
+            PatchVersion = manager.RemotePatchVersion,
+            LauncherRecord = manager.RemotePatchManifestText,
+            LatestEngineVersion = miniPack?.CurrentVersion ?? string.Empty,
+            EngineVersion = !string.IsNullOrEmpty(miniPack?.EngineVersion)
+                ? miniPack.EngineVersion
+                : manager.RemotePatchManifest?.EngineVersion ?? string.Empty
+        };
+
         bool engineMissing = !File.Exists(Path.Combine(gamePath, NeteaseGamesPaths.GameExecutableRelativePath));
 
         // A repair checks the engine against what is on disk; it does not chase a newer engine version, which
@@ -491,9 +645,17 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
             // engine failed with "the patch could not be applied".
             IReadOnlyList<string> engineHosts = NeteaseGamesContentEndpoints.GetEnginePayloadHosts();
 
-            foreach (NeteaseGamesEngineFile file in await manager
-                         .FetchEnginePayloadFileListAsync(miniPack.LooseFileParentDir, token)
-                         .ConfigureAwait(false))
+            IReadOnlyList<NeteaseGamesEngineFile> engineFiles = await manager
+                .FetchEnginePayloadFileListAsync(miniPack.LooseFileParentDir, token)
+                .ConfigureAwait(false);
+
+            string packageCheck = NeteaseGamesLocalState.ExtractPackageCheckFromEngineFiles(engineFiles);
+            if (!string.IsNullOrEmpty(packageCheck))
+            {
+                plan.PackageCheck = packageCheck;
+            }
+
+            foreach (NeteaseGamesEngineFile file in engineFiles)
             {
                 // `used_del_dir\mpk_res\...` looks like a delete marker but is not: it delivers the root level
                 // resource packages (Resources*.mpk / ResourceEx*.mpk / mpk_filelist.info / package_resource.info)
@@ -526,7 +688,8 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
             // it and never kept a copy, so a fresh installation had no Engine\md5_engine.txt - the file the official
             // installation carries (21,811 bytes, measured 2026-10-26) and the game verifies its engine against.
             string engineListPath = Path.Combine(gamePath, NeteaseGamesPaths.EngineMd5RelativePath);
-            if (!File.Exists(engineListPath))
+            if (isFreshInstall || !File.Exists(engineListPath) ||
+                (mode == NeteaseGamesPlanMode.Update && manager.HasEngineUpdate))
             {
                 plan.Items.Add(new NeteaseGamesDownloadItem
                 {
@@ -708,6 +871,13 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
                     // that already has it keeps it, and the tier is not described by the patch list.
                     await BuildShaderAssemblyPlanAsync(manager, plan, contentVersion, manifest.BaseVersion, token)
                         .ConfigureAwait(false);
+
+                    // Verified live on S2 (6929327) on 2026-12-06: once Patch.mpkinfo (INFO_ISDIR=1), clean
+                    // ResourceExA.patchinfo (no status.suffix=1), binary v4 ResourceExA.mpkinfo (with MD5), and
+                    // engine-derived bookkeeping (pkgversion, pkgcheck, latest_engine_ver, patch_info, fenbao_mode,
+                    // dxmode, cur_driver, gameversion, versiondata.json, patchmd5) are written together, ywzh.exe
+                    // mounts custom plugin-packed shards and enters the login screen with 0 bytes downloaded.
+                    plan.IsVendorLayoutVerified = CanCommitFreshInstall(plan);
                 }
             }
         }
@@ -1080,13 +1250,17 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
             return plan;
         }
 
-        // Which pool paths are standalone patch files rather than shard resources. A fresh install has no local
-        // index to compare against, so the distinction is made from the path shape - the same three names the live
-        // installation carries as plain files and that its own Patch.mpkinfo does not describe. It deliberately is
-        // NOT "every single-resource chunk": 672 such chunks ('Fonts_1', 'CGs_0', 'Char_14', ...) are ordinary
-        // shard resources, and treating them as files would drop them out of the base tier.
-        HashSet<string> loosePaths = [NeteaseGamesBaseLooseFiles.Prerequisite,
-            NeteaseGamesBaseLooseFiles.LazycodeDictionary, NeteaseGamesBaseLooseFiles.FourAFontBlob];
+        // Standalone patch files are announced by the patch list's `mpkexclude` intersecting `common`/`windows64_common`
+        // (verified on both Nov-28 and S2: exactly `prerequisite`, `Misc/lazycode_zstd_dict`, and `4a/4a31...`).
+        // Union with the known baseline set so a minimal manifest still preserves them.
+        HashSet<string> loosePaths = new(NeteaseGamesBaseLooseFiles.All, StringComparer.Ordinal);
+        foreach (string excluded in remote.MpkExclude)
+        {
+            if (remote.LooseFiles.ContainsKey(excluded))
+            {
+                loosePaths.Add(excluded);
+            }
+        }
 
         NeteaseGamesBaseLayout layout = NeteaseGamesBaseLayoutPlanner.Plan(ordered, sizes, loosePaths);
 
@@ -1145,7 +1319,7 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
         // The standalone patch files are not part of the shard layout; they are downloaded as whole objects.
         foreach (NeteaseGamesBigChunk chunk in ordered)
         {
-            if (chunk.Paths.Count != 1 || !NeteaseGamesBaseLooseFiles.IsLoose(chunk.Paths[0]))
+            if (chunk.Paths.Count != 1 || !loosePaths.Contains(chunk.Paths[0]))
             {
                 continue;
             }
@@ -1319,31 +1493,51 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
     }
 
     /// <summary>
-    ///     Writes <c>LocalData\Patch\ResourceExA.patchinfo</c> for the shader layout the assembly produced.
+    ///     Writes <c>LocalData\Patch\ResourceExA.patchinfo</c> (SQLite <c>info0</c> with <c>max_index</c> only) and
+    ///     <c>LocalData\Patch\ResourceExA.mpkinfo</c> (binary v4 MPK index with MD5 trailer) for the shader assembly.
     ///     <para>
-    ///         The file is the shader counterpart of <c>Patch.mpkinfo</c>: a SQLite database whose table is
-    ///         <c>info1</c> (not <c>info0</c>) with two meta rows, <c>max_index</c> and <c>status</c>. Measured on the
-    ///         live file: 173,861 rows (173,859 resources + 2 directory placeholders <c>Shader</c> and
-    ///         <c>Shader/dx12</c>), <c>max_index=16</c>, and
-    ///         <c>status={"compacting": false, "suffix": 1, "extra": "", "delete_compacting": false}</c>.
-    ///     </para>
-    ///     <para>
-    ///         Every row carries the real per-resource hash from the shader cache list, not 0: measured, all 173,859
-    ///         hashes of the live index equal the values in <c>shadercachelist_dx12.txt</c>.
+    ///         Verified on 2026-12-06 against three independent official completed installations:
+    ///         <list type="bullet">
+    ///             <item>
+    ///                 <c>ResourceExA.patchinfo</c> stores all shader resources + directory placeholders
+    ///                 (<c>INFO_ISDIR = 1</c>) in <c>info0</c> with ONLY <c>meta["max_index"]</c> (NO <c>status</c>
+    ///                 key). Writing a bogus <c>status = {"suffix": 1, ...}</c> pointed <c>SimplePatchMpk</c> at a
+    ///                 non-existent <c>info1</c> table and triggered a ~4 GB <c>big_shader_*</c> re-download.
+    ///             </item>
+    ///             <item>
+    ///                 <c>ResourceExA.mpkinfo</c> is the compiled binary v4 index actually mounted by the NeoX engine
+    ///                 (524,169 / 524,169 entries verified byte-for-byte including the trailing MD5).
+    ///             </item>
+    ///         </list>
     ///     </para>
     /// </summary>
     /// <param name="patchDirectory">The <c>LocalData\Patch</c> directory.</param>
     /// <param name="assembly">The shader assembly that was written.</param>
     /// <param name="cacheList">The shader cache list that supplied the hashes.</param>
-    private static void WriteShaderIndex(string patchDirectory, NeteaseGamesBaseAssemblyPlan assembly,
+    internal static void WriteShaderIndex(string patchDirectory, NeteaseGamesBaseAssemblyPlan assembly,
         NeteaseGamesShaderCacheList? cacheList)
     {
-        List<NeteaseGamesBaseIndexWriter.Row> rows = new(assembly.Placements.Count);
+        List<NeteaseGamesBaseIndexWriter.Row> rows = new(assembly.Placements.Count + 4);
+        List<NeteaseGamesBinaryMpkInfo.Entry> binaryEntries = new(assembly.Placements.Count + 4);
+        HashSet<string> emittedBinaryDirs = new(StringComparer.Ordinal);
+
         foreach (NeteaseGamesBasePlacement placement in assembly.Placements)
         {
             if (placement.Size <= 0)
             {
                 continue;
+            }
+
+            // Place each direct parent directory entry immediately before its first child in the binary index,
+            // matching the exact fresh-install ordering observed in official ResourceExA.mpkinfo files.
+            int slash = placement.Path.LastIndexOf('/');
+            if (slash > 0)
+            {
+                string parent = placement.Path[..slash];
+                if (emittedBinaryDirs.Add(parent))
+                {
+                    binaryEntries.Add(new NeteaseGamesBinaryMpkInfo.Entry(parent, 0, 0, 0, IsDirectory: true));
+                }
             }
 
             ulong hash = cacheList is not null &&
@@ -1357,13 +1551,18 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
                 (ushort)placement.ShardIndex,
                 (uint)placement.Offset,
                 hash));
+
+            binaryEntries.Add(new NeteaseGamesBinaryMpkInfo.Entry(
+                placement.Path,
+                (uint)placement.Offset,
+                (uint)placement.Size,
+                (ushort)placement.ShardIndex));
         }
 
-        // The live shader index carries two placeholder rows for the directory tree (`Shader` and `Shader/dx12`),
-        // so the same placeholder rule as the base tier applies here too.
+        // Directory rows carry INFO_ISDIR = 1 (byte 18) in the SQLite index.
         foreach (string directory in EnumerateDirectories(rows))
         {
-            rows.Add(new NeteaseGamesBaseIndexWriter.Row(directory, 0, 0, 0, 0));
+            rows.Add(new NeteaseGamesBaseIndexWriter.Row(directory, 0, 0, 0, 0, IsDirectory: true));
         }
 
         string indexPath = Path.Combine(patchDirectory, ShaderIndexFileName);
@@ -1374,26 +1573,45 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
             NeteaseGamesBaseIndexWriter.Write(stream, NeteaseGamesBaseIndex.ShaderTableName, rows,
             [
                 new KeyValuePair<string, string>("max_index",
-                    (assembly.ShardCount - 1).ToString(System.Globalization.CultureInfo.InvariantCulture)),
-                new KeyValuePair<string, string>("status", ShaderIndexStatus)
+                    Math.Max(0, assembly.ShardCount - 1).ToString(System.Globalization.CultureInfo.InvariantCulture))
             ]);
         }
 
         File.Move(temporary, indexPath, overwrite: true);
 
+        string binaryIndexPath = Path.Combine(patchDirectory, NeteaseGamesPaths.ShaderBinaryIndexFileName);
+        string binaryTemporary = binaryIndexPath + ".tmp";
+        using (FileStream binaryStream = new(binaryTemporary, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
+        {
+            NeteaseGamesBinaryMpkInfo.Write(binaryStream, binaryEntries);
+        }
+
+        File.Move(binaryTemporary, binaryIndexPath, overwrite: true);
+
         SharedStatic.InstanceLogger?.LogInformation(
-            "[NeteaseGames] Wrote {Path}: {Resources} resources + {Directories} directories across {Shards} shards",
-            indexPath, assembly.Placements.Count, rows.Count - assembly.Placements.Count, assembly.ShardCount);
+            "[NeteaseGames] Wrote {Path} and {BinaryPath}: {Resources} resources + {Directories} directories across {Shards} shards",
+            indexPath, binaryIndexPath, assembly.Placements.Count, rows.Count - assembly.Placements.Count, assembly.ShardCount);
+    }
+
+    /// <summary>
+    ///     Returns <c>true</c> only when a fresh-install plan has resolved every required tier assembly and vendor
+    ///     bookkeeping input needed to commit a zero-repair installation.
+    /// </summary>
+    public static bool CanCommitFreshInstall(NeteaseGamesDownloadPlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+
+        return !plan.IsRemoteListUnavailable &&
+               !plan.IsFreshInstallUnsupported &&
+               plan.PatchVersion > 0 &&
+               !string.IsNullOrEmpty(plan.PackageCheck) &&
+               !string.IsNullOrEmpty(plan.LatestEngineVersion) &&
+               plan.BaseAssembly is { Steps.Count: > 0, ShardCount: > 0 } &&
+               plan.ShaderAssembly is { Steps.Count: > 0, ShardCount: > 0 };
     }
 
     /// <summary>The file name of the shader tier index.</summary>
     public const string ShaderIndexFileName = "ResourceExA.patchinfo";
-
-    /// <summary>
-    ///     The <c>status</c> meta value of the live <c>ResourceExA.patchinfo</c> (measured 2026-10-26).
-    /// </summary>
-    public const string ShaderIndexStatus =
-        "{\"compacting\": false, \"suffix\": 1, \"extra\": \"\", \"delete_compacting\": false}";
 
     /// <summary>
     ///     Writes <c>LocalData\Patch\Patch.mpkinfo</c> for the layout the assembly produced.
@@ -1412,7 +1630,7 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
     /// </summary>
     /// <param name="patchDirectory">The <c>LocalData\Patch</c> directory.</param>
     /// <param name="assembly">The assembly that was written.</param>
-    private static void WriteBaseIndex(string patchDirectory, NeteaseGamesBaseAssemblyPlan assembly,
+    internal static void WriteBaseIndex(string patchDirectory, NeteaseGamesBaseAssemblyPlan assembly,
         NeteaseGamesShaderCacheList? shaderCacheList, NeteaseGamesDownloadPlan plan)
     {
         // Every row carries the vendor's 64 bit content hash. The vendor's own index has a non-zero hash in all
@@ -1457,12 +1675,11 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
         }
 
         // The live index carries one placeholder row per directory that holds resources (size 0, shard 0,
-        // offset 0, hash 0). Measured on 2026-10-26: 2,460 of them, and they are exactly the set of parent
-        // directories of the shard resources (the three standalone patch files are not counted). Leaving them out
-        // produced an index with 232,450 rows where the vendor's has 234,910.
+        // offset 0, hash 0, INFO_ISDIR = 1). Measured on 2026-10-26 and 2026-12-06: every directory row carries
+        // byte 18 = 1 (INFO_ISDIR) in Patch.mpkinfo and ResourceExA.patchinfo.
         foreach (string directory in EnumerateDirectories(rows))
         {
-            rows.Add(new NeteaseGamesBaseIndexWriter.Row(directory, 0, 0, 0, 0));
+            rows.Add(new NeteaseGamesBaseIndexWriter.Row(directory, 0, 0, 0, 0, IsDirectory: true));
         }
 
         string indexPath = Path.Combine(patchDirectory, NeteaseGamesBaseIndex.FileName);
@@ -1528,6 +1745,8 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
         {
             return "[]";
         }
+
+        families.Sort(StringComparer.Ordinal);
 
         System.Text.StringBuilder builder = new("[");
         for (int i = 0; i < families.Count; i++)
@@ -1753,7 +1972,7 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
     /// <param name="gamePath">The installation root.</param>
     /// <param name="remote">The remote patch list (its index names decide what is read).</param>
     /// <param name="token">Cancel token.</param>
-    private static async Task<Dictionary<uint, long>> ReadLocalShardLayoutsAsync(string gamePath,
+    internal static async Task<Dictionary<uint, long>> ReadLocalShardLayoutsAsync(string gamePath,
         NeteaseGamesPatchList remote, CancellationToken token)
     {
         Dictionary<uint, long> layouts = [];

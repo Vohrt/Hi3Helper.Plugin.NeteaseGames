@@ -223,6 +223,12 @@ public static class NeteaseGamesGameLauncher
                 return false;
             }
 
+            string profileKey = context.GameManager is NeteaseGamesGameManager netManager
+                ? netManager.ProfileKey
+                : NeteaseGamesGameSettingsStore.DefaultProfileKey;
+            NeteaseGamesSettingsSnapshot settings = NeteaseGamesGameSettingsStore.GetFor(profileKey).GetSnapshot();
+            string launchArgs = NeteaseGamesGameSettingsStore.BuildLaunchArguments(startArgument, settings);
+
             ProcessStartInfo startInfo = new(executable)
             {
                 // The game resolves its resources relative to the working directory, so it has to be the
@@ -232,12 +238,14 @@ public static class NeteaseGamesGameLauncher
                 // the shell - a plain CreateProcess would fail with ERROR_ELEVATION_REQUIRED (740).
                 UseShellExecute = true,
                 Verb = "runas",
-                Arguments = QuoteArguments(CombineArguments(DefaultGameArguments, startArgument))
+                Arguments = QuoteArguments(launchArgs)
             };
 
             // The stored login state is applied only around the start: the tokens are a credential and must
             // not stay in the long living host process.
-            using IDisposable? session = NeteaseGamesSession.ApplyStoredSession();
+            using IDisposable? session = settings.UseStoredSession
+                ? NeteaseGamesSession.ApplyStoredSession()
+                : null;
             if (session is not null)
             {
                 SharedStatic.InstanceLogger?.LogInformation("[NeteaseGames] The stored login state was applied");
@@ -545,19 +553,6 @@ public static class NeteaseGamesGameLauncher
         }
 
         return gamePath.Length > 0;
-    }
-
-    /// <summary>
-    ///     Merges the official arguments with the additional arguments of the host.
-    /// </summary>
-    private static string CombineArguments(string official, string? additional)
-    {
-        if (string.IsNullOrWhiteSpace(additional))
-        {
-            return official;
-        }
-
-        return official + " " + additional.Trim();
     }
 
     #endregion

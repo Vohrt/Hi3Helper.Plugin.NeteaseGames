@@ -7,9 +7,9 @@ using Xunit;
 namespace Hi3Helper.NeteaseGames.Tests;
 
 /// <summary>
-///     A fresh installation is not supported yet. The base packages (Patch.mpk, Patch1..127, ResourceExA..) are
-///     not part of the patch list and every content host path tried for them answers 404, so the installer has to
-///     refuse rather than report a completed installation that cannot start.
+///     Fresh installation is blocked until the vendor's shard layout and bookkeeping are both authoritative.
+///     A plan with all resource bytes but a custom layout is not a completed installation: the game repairs it
+///     with a long first-start pass and re-downloads the shader pool.
 /// </summary>
 public class FreshInstallGuardTests
 {
@@ -22,10 +22,22 @@ public class FreshInstallGuardTests
     }
 
     [Fact]
-    public void Plan_DefaultsToSupported()
+    public void Plan_DoesNotClaimAVerifiedVendorLayoutByDefault()
     {
-        // Update and Repair never set the flag.
-        Assert.False(new NeteaseGamesDownloadPlan().IsFreshInstallUnsupported);
+        Assert.False(new NeteaseGamesDownloadPlan().IsVendorLayoutVerified);
+    }
+
+    [Fact]
+    public void Plan_CanCarryAuthoritativeVendorIdentity()
+    {
+        NeteaseGamesDownloadPlan plan = new()
+        {
+            IsVendorLayoutVerified = true,
+            PackageVersion = 6521279
+        };
+
+        Assert.True(plan.IsVendorLayoutVerified);
+        Assert.Equal(6521279, plan.PackageVersion);
     }
 
     [Fact]

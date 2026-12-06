@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices.Marshalling;
+using Hi3Helper.NeteaseGames.Core.Localization;
 using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.Core.Management;
 using Hi3Helper.Plugin.Core.Management.PresetConfig;
@@ -26,12 +27,12 @@ public partial class SeaOfRemnantsPlugin : PluginBase
 
     public override void GetPluginName(out string result)
     {
-        result = "Sea of Remnants Plugin";
+        result = NeteaseGamesLocalization.Get("SoR.PluginName");
     }
 
     public override void GetPluginDescription(out string result)
     {
-        result = "A plugin for Sea of Remnants (遗忘之海, NetEase) in Collapse Launcher";
+        result = NeteaseGamesLocalization.Get("SoR.PluginDesc");
     }
 
     public override void GetPluginAuthor(out string result)

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text.Json;
@@ -78,6 +79,51 @@ public static class NeteaseGamesPaths
     ///     Name of the local package check file.
     /// </summary>
     public const string PackageCheckFileName = "pkgcheck";
+
+    /// <summary>
+    ///     Name of the local patch state JSON file (HEX_ encoded).
+    /// </summary>
+    public const string PatchInfoFileName = "patch_info";
+
+    /// <summary>
+    ///     Name of the fenbao mode marker file (<c>0</c> once fresh install finishes).
+    /// </summary>
+    public const string FenbaoModeFileName = "fenbao_mode";
+
+    /// <summary>
+    ///     Name of the graphics API mode file (<c>dx12</c>).
+    /// </summary>
+    public const string DxModeFileName = "dxmode";
+
+    /// <summary>
+    ///     Name of the active shader driver file (<c>dx12</c>).
+    /// </summary>
+    public const string CurDriverFileName = "cur_driver";
+
+    /// <summary>
+    ///     Name of the JSON file mirroring <c>package_version</c> and <c>patch_version</c>.
+    /// </summary>
+    public const string VersionDataFileName = "versiondata.json";
+
+    /// <summary>
+    ///     Relative path of the engine dump config carrying <c>Conditions.package_version</c>.
+    /// </summary>
+    public const string DumpConfigRelativePath = @"Engine\Binaries\Win64Release\dump.config";
+
+    /// <summary>
+    ///     Name of the root v4 binary archive index whose shards carry <c>pkgversion</c>.
+    /// </summary>
+    public const string ResourcesMpkInfoFileName = "Resources.mpkinfo";
+
+    /// <summary>
+    ///     File prefix of the root <c>Resources*.mpk</c> shard family.
+    /// </summary>
+    public const string ResourcesMpkPrefix = "Resources";
+
+    /// <summary>
+    ///     Name of the compiled binary v4 shader index in <c>LocalData\Patch</c>.
+    /// </summary>
+    public const string ShaderBinaryIndexFileName = "ResourceExA.mpkinfo";
 
     /// <summary>
     ///     The key the official launcher owns, relative to <c>HKEY_CURRENT_USER</c>.
@@ -770,6 +816,226 @@ public sealed class NeteaseGamesLocalState
 
         WriteLauncherRecord(patchDirectory, patchVersion, manifest, gameDirectory);
         WritePackageVersionIfKnown(patchDirectory, packageVersion);
+    }
+
+    /// <summary>
+    ///     Reads the base package version (<c>pkgversion</c>) directly from the engine payload already installed in
+    ///     <paramref name="gameDirectory" />.
+    ///     <para>
+    ///         Checks <c>Resources.mpkinfo</c> + <c>Resources*.mpk</c> entry <c>"pkgversion"</c> first (identical to
+    ///         official <c>get_pkgversion_in_package</c>), then falls back to
+    ///         <c>Engine\Binaries\Win64Release\dump.config</c>'s <c>Conditions.package_version</c>. Verified across
+    ///         both Nov-28 (<c>6743677</c>) and S2 (<c>6894654</c>) rounds.
+    ///     </para>
+    /// </summary>
+    public static long ReadPackageVersionFromEnginePayload(string gameDirectory)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(gameDirectory);
+
+        string resourcesIndexPath = Path.Combine(gameDirectory, NeteaseGamesPaths.ResourcesMpkInfoFileName);
+        if (NeteaseGamesBinaryMpkInfo.TryReadFileFromArchive(
+                resourcesIndexPath,
+                gameDirectory,
+                NeteaseGamesPaths.ResourcesMpkPrefix,
+                NeteaseGamesPaths.PackageVersionFileName,
+                out byte[] rawPkgVersion))
+        {
+            string text = System.Text.Encoding.UTF8.GetString(rawPkgVersion).Trim();
+            if (long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long fromArchive) &&
+                fromArchive > 0)
+            {
+                return fromArchive;
+            }
+        }
+
+        return ReadPackageVersionFromDumpConfig(Path.Combine(gameDirectory, NeteaseGamesPaths.DumpConfigRelativePath));
+    }
+
+    /// <summary>
+    ///     Parses <c>Conditions.package_version</c> from <c>Engine\Binaries\Win64Release\dump.config</c>.
+    /// </summary>
+    public static long ReadPackageVersionFromDumpConfig(string dumpConfigPath)
+    {
+        if (string.IsNullOrEmpty(dumpConfigPath) || !File.Exists(dumpConfigPath))
+        {
+            return 0;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(dumpConfigPath));
+            if (doc.RootElement.TryGetProperty("Conditions", out JsonElement conditions) &&
+                conditions.ValueKind == JsonValueKind.Object &&
+                conditions.TryGetProperty("package_version", out JsonElement pkgVer))
+            {
+                if (pkgVer.ValueKind == JsonValueKind.Number && pkgVer.TryGetInt64(out long num) && num > 0)
+                {
+                    return num;
+                }
+
+                if (pkgVer.ValueKind == JsonValueKind.String &&
+                    long.TryParse(pkgVer.GetString()?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture,
+                        out long parsed) && parsed > 0)
+                {
+                    return parsed;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            // Best effort fallback.
+        }
+
+        return 0;
+    }
+
+    /// <summary>
+    ///     Reads <c>pkgcheck</c> (the 64-bit hash of <c>package_resource.info</c>) from
+    ///     <c>Engine\md5_engine.txt</c>. Verified against official fresh and updated installs (<c>2462448220628315564</c>
+    ///     on Nov-28, <c>2109467858989182231</c> on S2).
+    /// </summary>
+    public static string ReadPackageCheckFromEngineList(string gameDirectory)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(gameDirectory);
+        string path = Path.Combine(gameDirectory, NeteaseGamesPaths.EngineMd5RelativePath);
+        if (!File.Exists(path))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            return ExtractPackageCheckFromEngineFiles(
+                NeteaseGamesEnginePatcher.ParseEngineFileList(File.ReadAllText(path)));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>
+    ///     Extracts the <c>pkgcheck</c> token from a parsed <c>md5_engine.txt</c> entry list.
+    /// </summary>
+    public static string ExtractPackageCheckFromEngineFiles(IEnumerable<NeteaseGamesEngineFile> engineFiles)
+    {
+        ArgumentNullException.ThrowIfNull(engineFiles);
+
+        foreach (NeteaseGamesEngineFile file in engineFiles)
+        {
+            string target = NeteaseGamesEnginePatcher.ResolveTargetPath(file);
+            if (string.Equals(target, "package_resource.info", StringComparison.OrdinalIgnoreCase) && file.Hash != 0)
+            {
+                return file.Hash.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+
+        return string.Empty;
+    }
+
+    /// <summary>
+    ///     Formats the <c>gameversion</c> token (<c>CN_windows_&lt;hash&gt;_&lt;packageVersion&gt;_&lt;patchVersion&gt;</c>).
+    /// </summary>
+    public static string BuildGameVersionToken(string? engineVersion, long packageVersion, long patchVersion)
+    {
+        string shortHash = "000000000";
+        if (!string.IsNullOrWhiteSpace(engineVersion))
+        {
+            string[] parts = engineVersion.Trim().Split('_', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2 && parts[1].Length >= 6)
+            {
+                shortHash = parts[1];
+            }
+        }
+
+        return string.Create(CultureInfo.InvariantCulture,
+            $"CN_windows_{shortHash}_{packageVersion}_{patchVersion}");
+    }
+
+    /// <summary>
+    ///     Writes the complete set of vendor fresh-install bookkeeping files after all payload tiers have been
+    ///     installed and verified.
+    /// </summary>
+    public static void WriteFreshInstallBookkeeping(
+        string gameDirectory,
+        long patchVersion,
+        string? manifest,
+        string? latestEngineVersion,
+        string? engineVersion,
+        long packageVersionOverride = 0,
+        string? packageCheckOverride = null)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(gameDirectory);
+
+        string patchDirectory = Path.Combine(gameDirectory, NeteaseGamesPaths.PatchDirectoryRelativePath);
+        string documentsDirectory = Path.Combine(gameDirectory, NeteaseGamesPaths.DocumentsRelativePath);
+        Directory.CreateDirectory(patchDirectory);
+        Directory.CreateDirectory(documentsDirectory);
+
+        long packageVersion = packageVersionOverride > 0
+            ? packageVersionOverride
+            : ReadPackageVersionFromEnginePayload(gameDirectory);
+        string packageCheck = !string.IsNullOrWhiteSpace(packageCheckOverride)
+            ? packageCheckOverride.Trim()
+            : ReadPackageCheckFromEngineList(gameDirectory);
+        string resolvedEngineVersion = !string.IsNullOrWhiteSpace(engineVersion)
+            ? engineVersion.Trim()
+            : ReadText(Path.Combine(gameDirectory, NeteaseGamesPaths.BuiltVersionRelativePath));
+
+        if (packageVersion > 0)
+        {
+            WriteAtomicText(Path.Combine(patchDirectory, NeteaseGamesPaths.PackageVersionFileName),
+                packageVersion.ToString(CultureInfo.InvariantCulture));
+        }
+
+        if (!string.IsNullOrEmpty(packageCheck))
+        {
+            WriteAtomicText(Path.Combine(patchDirectory, NeteaseGamesPaths.PackageCheckFileName), packageCheck);
+        }
+
+        if (!string.IsNullOrWhiteSpace(latestEngineVersion))
+        {
+            WriteAtomicText(Path.Combine(patchDirectory, NeteaseGamesPaths.LatestEngineVersionFileName),
+                latestEngineVersion.Trim());
+        }
+
+        WriteAtomicText(Path.Combine(patchDirectory, NeteaseGamesPaths.FenbaoModeFileName), "0");
+        WriteAtomicText(Path.Combine(patchDirectory, NeteaseGamesPaths.DxModeFileName), "dx12");
+        WriteAtomicText(Path.Combine(patchDirectory, NeteaseGamesPaths.CurDriverFileName), "dx12");
+
+        byte[] patchInfoBytes = NeteaseGamesCrypto.EncryptHexEnvelope(
+            System.Text.Encoding.UTF8.GetBytes("{\"base\": [0, 0], \"common\": [0, 0]}"));
+        WriteAtomicBytes(Path.Combine(patchDirectory, NeteaseGamesPaths.PatchInfoFileName), patchInfoBytes);
+
+        if (packageVersion > 0 && patchVersion > 0)
+        {
+            WriteAtomicText(Path.Combine(patchDirectory, NeteaseGamesPaths.GameVersionFileName),
+                BuildGameVersionToken(resolvedEngineVersion, packageVersion, patchVersion));
+
+            string versionDataJson = string.Create(CultureInfo.InvariantCulture,
+                $"{{\"package_version\": {packageVersion}, \"patch_version\": \"{patchVersion}\"}}");
+            WriteAtomicText(Path.Combine(patchDirectory, NeteaseGamesPaths.VersionDataFileName), versionDataJson);
+            WriteAtomicText(Path.Combine(documentsDirectory, NeteaseGamesPaths.VersionDataFileName), versionDataJson);
+        }
+
+        if (patchVersion > 0)
+        {
+            WriteLauncherRecord(patchDirectory, patchVersion, manifest, gameDirectory);
+        }
+    }
+
+    private static void WriteAtomicText(string path, string content)
+    {
+        string temporary = path + ".tmp";
+        File.WriteAllText(temporary, content);
+        File.Move(temporary, path, overwrite: true);
+    }
+
+    private static void WriteAtomicBytes(string path, byte[] content)
+    {
+        string temporary = path + ".tmp";
+        File.WriteAllBytes(temporary, content);
+        File.Move(temporary, path, overwrite: true);
     }
 
     /// <summary>

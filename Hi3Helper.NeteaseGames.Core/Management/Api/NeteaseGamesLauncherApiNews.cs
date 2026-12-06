@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
+using Hi3Helper.NeteaseGames.Core.Localization;
 using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.Core.Management;
 using Hi3Helper.Plugin.Core.Management.Api;
@@ -107,7 +108,8 @@ public partial class NeteaseGamesLauncherApiNews : LauncherApiNewsBase
                 NeteaseGamesEndpoints.NoticeListName);
 
             string xml = await _httpClient.GetStringAsync(manifestUri, token).ConfigureAwait(false);
-            List<NoticeEntry> entries = ParseManifest(xml);
+            string preferredLang = NeteaseGamesLocalization.ResolveNoticeLanguageCode();
+            List<NoticeEntry> entries = ParseManifest(xml, preferredLang);
 
             Dictionary<string, NoticeDetail> details = await ResolveDetailsAsync(entries, token).ConfigureAwait(false);
 
@@ -225,7 +227,11 @@ public partial class NeteaseGamesLauncherApiNews : LauncherApiNewsBase
     ///     Parses the notice manifest into the entries that are currently published.
     /// </summary>
     /// <param name="xml">The manifest.</param>
-    public static List<NoticeEntry> ParseManifest(string xml)
+    /// <param name="preferredLanguage">
+    ///     Optional NetEase language code (e.g. <c>zh_CN</c>, <c>en_US</c>); falls back to <c>zh_CN</c> then the
+    ///     first available URL.
+    /// </param>
+    public static List<NoticeEntry> ParseManifest(string xml, string? preferredLanguage = null)
     {
         List<NoticeEntry> entries = [];
         if (string.IsNullOrWhiteSpace(xml))
@@ -251,6 +257,7 @@ public partial class NeteaseGamesLauncherApiNews : LauncherApiNewsBase
 
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         HashSet<string> seen = new(StringComparer.Ordinal);
+        string targetLang = string.IsNullOrWhiteSpace(preferredLanguage) ? "zh_CN" : preferredLanguage.Trim();
 
         foreach (XElement item in root.Descendants())
         {
@@ -262,14 +269,14 @@ public partial class NeteaseGamesLauncherApiNews : LauncherApiNewsBase
                 continue;
             }
 
-            ReadItem(item, isBanner, now, seen, entries);
+            ReadItem(item, isBanner, targetLang, now, seen, entries);
         }
 
         return entries;
     }
 
-    private static void ReadItem(XElement item, bool isBanner, long now, HashSet<string> seen,
-        List<NoticeEntry> entries)
+    private static void ReadItem(XElement item, bool isBanner, string preferredLanguage, long now,
+        HashSet<string> seen, List<NoticeEntry> entries)
     {
         long end = ReadTimestamp(item.Element("end_timestamp")?.Value);
         if (end > 0 && end < now)
@@ -284,6 +291,10 @@ public partial class NeteaseGamesLauncherApiNews : LauncherApiNewsBase
         }
 
         string? url = item.Elements("url")
+                          .FirstOrDefault(u => string.Equals(u.Attribute("title")?.Value, preferredLanguage,
+                              StringComparison.OrdinalIgnoreCase))
+                          ?.Value
+                      ?? item.Elements("url")
                           .FirstOrDefault(u => string.Equals(u.Attribute("title")?.Value, "zh_CN",
                               StringComparison.OrdinalIgnoreCase))
                           ?.Value

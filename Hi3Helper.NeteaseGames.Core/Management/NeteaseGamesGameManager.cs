@@ -31,7 +31,7 @@ public partial class NeteaseGamesGameManager : GameManagerBase
     ///     The maximum time the startup probe may take. The host awaits <see cref="InitAsync" /> while the
     ///     region loads, so a hanging endpoint must not be able to delay it.
     /// </summary>
-    public static readonly TimeSpan StartupProbeTimeout = TimeSpan.FromSeconds(5);
+    public static readonly TimeSpan StartupProbeTimeout = TimeSpan.FromMilliseconds(4500);
 
     private readonly object _syncRoot = new();
     private readonly HttpClient _httpClient;
@@ -42,11 +42,18 @@ public partial class NeteaseGamesGameManager : GameManagerBase
     private bool _remoteProbed;
     private bool _hasEngineUpdate;
 
+    /// <summary>The profile key used to scope persisted plugin settings.</summary>
+    public string ProfileKey { get; }
+
     /// <summary>
     ///     Creates a game manager.
     /// </summary>
-    public NeteaseGamesGameManager()
+    /// <param name="profileKey">Optional profile key for settings scoping.</param>
+    public NeteaseGamesGameManager(string? profileKey = null)
     {
+        ProfileKey = string.IsNullOrWhiteSpace(profileKey)
+            ? NeteaseGamesGameSettingsStore.DefaultProfileKey
+            : profileKey.Trim();
         _httpClient = NeteaseGamesHttp.CreateClient();
     }
 

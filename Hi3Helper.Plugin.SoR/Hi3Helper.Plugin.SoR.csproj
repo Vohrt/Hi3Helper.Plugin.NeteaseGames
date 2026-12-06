@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
-        <TargetFramework>net10.0</TargetFramework>
+        <TargetFramework>net11.0</TargetFramework>
         <ImplicitUsings>disable</ImplicitUsings>
         <Nullable>enable</Nullable>
         <Platforms>x64</Platforms>
@@ -20,7 +20,7 @@
         <Copyright>Copyright 2026 $(Company)</Copyright>
         <!-- The self updater compares this against the manifest on the release branch: a fix that is deployed
              under an unchanged version can never reach a machine that already has that version. -->
-        <Version>0.7.3</Version>
+        <Version>1.1.0</Version>
         <Configurations>Debug;Release;DebugNoReflection;ReleaseNoReflection</Configurations>
         <Title>Hi3Helper.Plugin.SoR</Title>
     </PropertyGroup>
@@ -34,12 +34,12 @@
     </PropertyGroup>
 
     <PropertyGroup Condition="'$(Configuration)'=='DebugNoReflection'">
-        <DefineConstants>$(DefineConstants);DEBUG;USELIGHTWEIGHTJSONPARSER</DefineConstants>
+        <DefineConstants>$(DefineConstants);DEBUG;USELIGHTWEIGHTJSONPARSER;MANUALCOM</DefineConstants>
         <Optimize>false</Optimize>
     </PropertyGroup>
 
     <PropertyGroup Condition="'$(Configuration)'=='ReleaseNoReflection'">
-        <DefineConstants>$(DefineConstants);USELIGHTWEIGHTJSONPARSER</DefineConstants>
+        <DefineConstants>$(DefineConstants);USELIGHTWEIGHTJSONPARSER;MANUALCOM</DefineConstants>
         <Optimize>true</Optimize>
     </PropertyGroup>
 
