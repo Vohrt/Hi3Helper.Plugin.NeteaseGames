@@ -37,14 +37,20 @@ namespace Hi3Helper.NeteaseGames.Core.Management;
 /// </summary>
 public sealed class NeteaseGamesProgressTracker
 {
+    /// <summary>Default minimum interval between streaming byte-only progress callbacks to the host.</summary>
+    public const long DefaultStreamThrottleMs = 100;
+
     private readonly object _gate = new();
     private readonly InstallProgressDelegate? _delegate;
+    private readonly Func<long> _clock;
+    private readonly long _streamThrottleMs;
     private readonly long _totalBytes;
     private readonly int _totalCount;
 
     private long _bytes;
     private int _count;
     private long _lastAbsolute;
+    private long _lastReportTick;
 
     /// <summary>
     ///     Creates a tracker.
@@ -52,11 +58,20 @@ public sealed class NeteaseGamesProgressTracker
     /// <param name="progressDelegate">The host's callback (may be <c>null</c>).</param>
     /// <param name="totalBytes">The total the percentage is computed against.</param>
     /// <param name="totalCount">The total number of objects the run reports.</param>
-    public NeteaseGamesProgressTracker(InstallProgressDelegate? progressDelegate, long totalBytes, int totalCount)
+    /// <param name="clock">Optional monotonic millisecond clock (for deterministic tests).</param>
+    /// <param name="streamThrottleMs">Minimum interval in ms between streaming <see cref="AddBytes" /> reports.</param>
+    public NeteaseGamesProgressTracker(
+        InstallProgressDelegate? progressDelegate,
+        long totalBytes,
+        int totalCount,
+        Func<long>? clock = null,
+        long streamThrottleMs = DefaultStreamThrottleMs)
     {
         _delegate = progressDelegate;
         _totalBytes = totalBytes;
         _totalCount = totalCount;
+        _clock = clock ?? (() => Environment.TickCount64);
+        _streamThrottleMs = Math.Max(0, streamThrottleMs);
     }
 
     /// <summary>The number of bytes accounted for so far.</summary>
@@ -94,6 +109,27 @@ public sealed class NeteaseGamesProgressTracker
     }
 
     /// <summary>
+    ///     Streams incremental downloaded bytes without advancing the completed work-unit count, throttled to
+    ///     <see cref="DefaultStreamThrottleMs" /> so the host's total ring, downloaded size, speed, and ETA update
+    ///     smoothly while large chunks are in flight instead of freezing until chunk completion.
+    /// </summary>
+    /// <param name="bytes">Positive byte delta received since the previous report.</param>
+    public void AddBytes(long bytes)
+    {
+        if (bytes <= 0)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            _bytes += bytes;
+        }
+
+        Report(force: false);
+    }
+
+    /// <summary>
     ///     Adds the bytes of one finished object (the assemblers report this way) and counts it as one work unit.
     /// </summary>
     /// <param name="bytes">The size of the object that just finished.</param>
@@ -111,7 +147,7 @@ public sealed class NeteaseGamesProgressTracker
             _count += Math.Max(0, units);
         }
 
-        Report();
+        Report(force: true);
     }
 
     /// <summary>
@@ -164,8 +200,10 @@ public sealed class NeteaseGamesProgressTracker
         Report();
     }
 
-    /// <summary>Reports the current total to the host.</summary>
-    public void Report()
+    /// <summary>Reports the current total to the host immediately.</summary>
+    public void Report() => Report(force: true);
+
+    private void Report(bool force)
     {
         if (_delegate is null)
         {
@@ -176,6 +214,13 @@ public sealed class NeteaseGamesProgressTracker
         int count;
         lock (_gate)
         {
+            long now = _clock();
+            if (!force && _lastReportTick != 0 && now - _lastReportTick < _streamThrottleMs)
+            {
+                return;
+            }
+
+            _lastReportTick = now;
             bytes = _bytes;
             count = _count;
         }

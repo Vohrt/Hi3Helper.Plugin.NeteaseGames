@@ -165,7 +165,9 @@ public static class NeteaseGamesBaseAssembler
         Action<long, int>? progress,
         CancellationToken token,
         Func<int, string>? shardFileName = null,
-        int parallelism = ShardParallelism)
+        int parallelism = ShardParallelism,
+        Action<long>? onBytes = null,
+        NeteaseGamesPerFileProgressTracker? perFileTracker = null)
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(downloader);
@@ -192,7 +194,7 @@ public static class NeteaseGamesBaseAssembler
                     try
                     {
                         return await AssembleShardAsync(shard, shardDirectory, stagingDirectory, downloader, progress,
-                                token, shardFileName)
+                                token, shardFileName, onBytes, perFileTracker)
                             .ConfigureAwait(false);
                     }
                     finally
@@ -228,7 +230,9 @@ public static class NeteaseGamesBaseAssembler
         NeteaseGamesDownloader downloader,
         Action<long, int>? progress,
         CancellationToken token,
-        Func<int, string> shardFileName)
+        Func<int, string> shardFileName,
+        Action<long>? onBytes,
+        NeteaseGamesPerFileProgressTracker? perFileTracker)
     {
         if (steps.Count == 0)
         {
@@ -237,6 +241,11 @@ public static class NeteaseGamesBaseAssembler
 
         int shardIndex = steps[0].ShardIndex;
         string shardPath = Path.Combine(shardDirectory, shardFileName(shardIndex));
+        long shardTotalBytes = 0;
+        for (int i = 0; i < steps.Count; i++)
+        {
+            shardTotalBytes += steps[i].Chunk.Size;
+        }
 
         // Resume: keep the longest prefix of chunks that is already on disk, byte for byte.
         long resumeOffset = 0;
@@ -295,6 +304,21 @@ public static class NeteaseGamesBaseAssembler
             create.SetLength(0);
         }
 
+        if (firstMissing >= steps.Count)
+        {
+            return null;
+        }
+
+        // Track Collapse's inner ring (ProgressRingPerFile) at the ~500 MB shard-file granularity rather than per
+        // tiny chunk so parallel chunk completions never make the inner ring snap backwards every 1-2 seconds.
+        using NeteaseGamesPerFileProgressTracker.TransferScope shardScope =
+            perFileTracker is not null && shardTotalBytes > 0
+                ? perFileTracker.Begin(shardTotalBytes)
+                : default;
+
+        long shardWritten = resumeOffset;
+        shardScope.Update(shardWritten, force: true);
+
         for (int i = firstMissing; i < steps.Count; i++)
         {
             token.ThrowIfCancellationRequested();
@@ -303,7 +327,32 @@ public static class NeteaseGamesBaseAssembler
             string chunkPath = Path.Combine(stagingDirectory,
                 $"big_{step.ShardIndex:D3}_{step.Chunk.Section}_{step.Chunk.Name}");
 
-            bool downloaded = await DownloadChunkAsync(step, chunkPath, downloader, token).ConfigureAwait(false);
+            long chunkReported = 0;
+            Action<long>? chunkProgress = (onBytes is not null || perFileTracker is not null)
+                ? written =>
+                {
+                    // Monotonic watermark per chunk: if a retry restarts from byte 0, already-reported bytes are
+                    // neither regressed nor double-counted.
+                    long clamped = Math.Min(written, step.Chunk.Size);
+                    long delta = clamped - chunkReported;
+                    if (delta <= 0)
+                    {
+                        return;
+                    }
+
+                    chunkReported = clamped;
+                    onBytes?.Invoke(delta);
+                    shardScope.Update(shardWritten + chunkReported);
+                }
+                : null;
+
+            bool downloaded = await DownloadChunkAsync(
+                step,
+                chunkPath,
+                downloader,
+                chunkProgress,
+                suppressPerFile: perFileTracker is not null,
+                token).ConfigureAwait(false);
             if (!downloaded)
             {
                 return $"{step.Chunk.Section}/{step.Chunk.Name}";
@@ -329,14 +378,37 @@ public static class NeteaseGamesBaseAssembler
             }
 
             TryDelete(chunkPath);
-            progress?.Invoke(size, 1);
+            shardWritten += size;
+            shardScope.Update(shardWritten);
+
+            if (onBytes is not null)
+            {
+                long remainder = size - chunkReported;
+                if (remainder > 0)
+                {
+                    onBytes(remainder);
+                }
+
+                // Bytes were streamed incrementally; only advance the completed chunk count here.
+                progress?.Invoke(0, 1);
+            }
+            else
+            {
+                progress?.Invoke(size, 1);
+            }
         }
 
+        shardScope.MarkCompleted();
         return null;
     }
 
     /// <summary>Downloads one chunk, trying the directory its manifest came from first.</summary>
-    private static Task<bool> DownloadChunkAsync(Step step, string chunkPath, NeteaseGamesDownloader downloader,
+    private static Task<bool> DownloadChunkAsync(
+        Step step,
+        string chunkPath,
+        NeteaseGamesDownloader downloader,
+        Action<long>? progress,
+        bool suppressPerFile,
         CancellationToken token)
     {
         // A chunk is served from the directory whose manifest listed it; the other directory is only a fallback
@@ -353,7 +425,7 @@ public static class NeteaseGamesBaseAssembler
             StagedPath = chunkPath
         };
 
-        return downloader.DownloadAsync(item, progress: null, token);
+        return downloader.DownloadAsync(item, progress, token, suppressPerFile);
     }
 
     private static void TryDelete(string path)

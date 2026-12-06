@@ -465,8 +465,16 @@ public sealed class NeteaseGamesDownloader
     /// <param name="item">The object to download.</param>
     /// <param name="progress">Reports the number of bytes that are on disk.</param>
     /// <param name="token">Cancel token.</param>
+    /// <param name="suppressPerFile">
+    ///     When <c>true</c>, skips opening a per-item scope on the per-file progress tracker (used by
+    ///     <see cref="NeteaseGamesBaseAssembler" /> when tracking a higher-level ~500 MB shard file scope).
+    /// </param>
     /// <returns>Whether the object is complete and verified.</returns>
-    public async Task<bool> DownloadAsync(NeteaseGamesDownloadItem item, Action<long>? progress, CancellationToken token)
+    public async Task<bool> DownloadAsync(
+        NeteaseGamesDownloadItem item,
+        Action<long>? progress,
+        CancellationToken token,
+        bool suppressPerFile = false)
     {
         string? directory = Path.GetDirectoryName(item.StagedPath);
         if (!string.IsNullOrEmpty(directory))
@@ -475,7 +483,7 @@ public sealed class NeteaseGamesDownloader
         }
 
         using NeteaseGamesPerFileProgressTracker.TransferScope perFile =
-            _perFileTracker is not null && item.ExpectedSize > 0
+            !suppressPerFile && _perFileTracker is not null && item.ExpectedSize > 0
                 ? _perFileTracker.Begin(item.ExpectedSize)
                 : default;
 

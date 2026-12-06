@@ -384,7 +384,9 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
                     downloader,
                     progress.AddDelta,
                     token,
-                    parallelism: parallelism).ConfigureAwait(false);
+                    parallelism: parallelism,
+                    onBytes: progress.AddBytes,
+                    perFileTracker: _perFileTracker).ConfigureAwait(false);
 
                 if (failedChunk is not null)
                 {
@@ -418,7 +420,9 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
                     progress.AddDelta,
                     token,
                     NeteaseGamesBaseLayoutPlanner.GetShaderShardFileName,
-                    parallelism).ConfigureAwait(false);
+                    parallelism,
+                    onBytes: progress.AddBytes,
+                    perFileTracker: _perFileTracker).ConfigureAwait(false);
 
                 if (failedChunk is not null)
                 {
