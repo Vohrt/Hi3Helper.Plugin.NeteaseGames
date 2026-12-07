@@ -56,6 +56,18 @@ public static class NeteaseGamesDownloadSpace
                 ComputeMaxChunkStagingBytes(shaderAssembly, workers));
         }
 
+        if (plan.BaseIncrementalPatch is { HasChanges: true } baseInc)
+        {
+            remainingBytes += baseInc.AppendedPayloadSize;
+            chunkStagingOverhead += baseInc.DownloadSize;
+        }
+
+        if (plan.ShaderIncrementalPatch is { HasChanges: true } shaderInc)
+        {
+            remainingBytes += shaderInc.AppendedPayloadSize;
+            chunkStagingOverhead += shaderInc.DownloadSize;
+        }
+
         foreach (NeteaseGamesDownloadItem item in plan.Items)
         {
             if (item.ExpectedSize <= 0)

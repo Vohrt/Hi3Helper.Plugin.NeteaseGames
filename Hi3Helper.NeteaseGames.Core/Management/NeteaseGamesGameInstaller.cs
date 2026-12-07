@@ -434,8 +434,70 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
                 WriteShaderIndex(patchDirectory, shaderAssembly, plan.ShaderCacheList);
             }
 
-            // Remove the empty base/shader chunk staging folder once both assemblies have succeeded.
-            if (plan.BaseAssembly is not null || plan.ShaderAssembly is not null)
+            // Incremental base-tier update (when @bigpatchmd5@ moved on an existing installation).
+            if (plan.BaseIncrementalPatch is { HasChanges: true } baseInc)
+            {
+                string patchDirectory = Path.Combine(gamePath, NeteaseGamesPaths.PatchDirectoryRelativePath);
+                string baseStaging = Path.Combine(patchDirectory, BaseStagingDirectoryName);
+
+                SharedStatic.InstanceLogger?.LogInformation(
+                    "[NeteaseGames] Applying incremental base tier update: {Chunks} chunks ({Size} bytes), {Removed} removed",
+                    baseInc.Chunks.Count, baseInc.DownloadSize, baseInc.RemovedPaths.Count);
+
+                string? failedChunk = await NeteaseGamesIncrementalPatcher.ApplyAsync(
+                    baseInc,
+                    patchDirectory,
+                    baseStaging,
+                    downloader,
+                    BuildFamilyList(plan),
+                    progress.AddDelta,
+                    token,
+                    parallelism: parallelism,
+                    onBytes: progress.AddBytes,
+                    perFileTracker: _perFileTracker).ConfigureAwait(false);
+
+                if (failedChunk is not null)
+                {
+                    throw new IOException(
+                        $"The incremental base tier update could not be applied ('{failedChunk}'). " +
+                        "Run the update again to retry; previously installed shards were left untouched.");
+                }
+            }
+
+            // Incremental shader-tier update (when @shadercachelistmd5@ moved on an existing installation).
+            if (plan.ShaderIncrementalPatch is { HasChanges: true } shaderInc)
+            {
+                string patchDirectory = Path.Combine(gamePath, NeteaseGamesPaths.PatchDirectoryRelativePath);
+                string shaderStaging = Path.Combine(patchDirectory, BaseStagingDirectoryName);
+
+                SharedStatic.InstanceLogger?.LogInformation(
+                    "[NeteaseGames] Applying incremental shader tier update: {Chunks} chunks ({Size} bytes), {Removed} removed",
+                    shaderInc.Chunks.Count, shaderInc.DownloadSize, shaderInc.RemovedPaths.Count);
+
+                string? failedChunk = await NeteaseGamesIncrementalPatcher.ApplyAsync(
+                    shaderInc,
+                    patchDirectory,
+                    shaderStaging,
+                    downloader,
+                    extraMpkinfoFamilies: null,
+                    progress.AddDelta,
+                    token,
+                    parallelism: parallelism,
+                    onBytes: progress.AddBytes,
+                    perFileTracker: _perFileTracker).ConfigureAwait(false);
+
+                if (failedChunk is not null)
+                {
+                    throw new IOException(
+                        $"The incremental shader tier update could not be applied ('{failedChunk}'). " +
+                        "Run the update again to retry; previously installed shader shards were left untouched.");
+                }
+            }
+
+            // Remove the empty base/shader chunk staging folder once all assemblies / incremental patches have succeeded.
+            if (plan.BaseAssembly is not null || plan.ShaderAssembly is not null ||
+                plan.BaseIncrementalPatch is { HasChanges: true } ||
+                plan.ShaderIncrementalPatch is { HasChanges: true })
             {
                 string baseStaging = Path.Combine(gamePath, NeteaseGamesPaths.PatchDirectoryRelativePath,
                     BaseStagingDirectoryName);
@@ -804,7 +866,9 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
                 "[NeteaseGames] The remote manifest is missing or carries no content version; nothing can be planned");
         }
 
-        // 3. The shader cache list.
+        NeteaseGamesLocalState localState = NeteaseGamesLocalState.Read(gamePath);
+
+        // 3. The shader cache list & local patch list.
         //
         // The official launcher keeps `shadercachelist_dx12.txt` in the patch directory and refreshes it with the
         // content version (measured 2026-10-23: 7,985,520 bytes on disk and on the content host, identical MD5).
@@ -813,16 +877,32 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
         if (manifest is not null && !string.IsNullOrEmpty(manifest.ContentVersion))
         {
             AppendShaderCacheList(plan, gamePath, manifest.ContentVersion,
-                NeteaseGamesLocalState.Read(gamePath), manifest.ShaderCacheListMd5);
+                localState, manifest.ShaderCacheListMd5);
 
-            // A fresh installation has no local patch list at all, and every later update compares against it. The
-            // content host serves the same document the launcher keeps locally (measured 2026-10-26: the file at the
-            // installed content version is byte-for-byte the local patchlist_windows64_normal.txt), so it is fetched
-            // once here and written under the launcher's own name.
-            if (isFreshInstall)
+            // A fresh installation has no local patch list at all, and every update that advances the content
+            // version must also refresh `patchlist_windows64_normal.txt` so it matches the newly installed round.
+            bool contentVersionMoved = !string.IsNullOrEmpty(localState.ContentVersion) &&
+                                       !string.Equals(localState.ContentVersion, manifest.ContentVersion,
+                                           StringComparison.Ordinal);
+            if (isFreshInstall || contentVersionMoved)
             {
                 AppendPatchList(plan, manifest.ContentVersion);
             }
+        }
+
+        // 4. Native incremental base-tier and shader-tier updates for existing installations.
+        //
+        // When a round advances `@bigpatchmd5@` or `@shadercachelistmd5@`, diff the local SQLite index
+        // (`Patch.mpkinfo` / `ResourceExA.patchinfo`) against the remote resource lists, download only the minimal
+        // set of changed chunks from `big_{contentVersion}` / `big_{baseVersion}`, slice the changed resources into
+        // the tail shard, and atomically rewrite the index(es).
+        if (mode is NeteaseGamesPlanMode.Update or NeteaseGamesPlanMode.Repair &&
+            manifest is not null &&
+            !string.IsNullOrEmpty(manifest.ContentVersion) &&
+            !plan.IsRemoteListUnavailable &&
+            plan.RemotePatchList is not null)
+        {
+            await PlanIncrementalTiersAsync(manager, plan, gamePath, manifest, localState, token).ConfigureAwait(false);
         }
 
         // ⚠ AssignStaging must run AFTER every item has been added. It used to run here, before the base tier's
@@ -1260,6 +1340,14 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
             return;
         }
 
+        if (plan.BaseIncrementalPatch is { IsComplete: true } incPatch)
+        {
+            SharedStatic.InstanceLogger?.LogInformation(
+                "[NeteaseGames] Base tier moved (@bigpatchmd5@ {Old} -> {New}); resolved natively via incremental patch ({Chunks} chunks, {Size} bytes)",
+                localFingerprint, remoteFingerprint, incPatch.Chunks.Count, incPatch.DownloadSize);
+            return;
+        }
+
         RejectBaseTier(
             $"the base tier changed (@bigpatchmd5@ {localFingerprint} -> {remoteFingerprint})");
 
@@ -1365,37 +1453,12 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
                 skipped.Name);
         }
 
-        // Which directory serves a chunk is decided by a measured rule, not by which manifest happened to list it:
-        // the line-0 directory serves the chunks THIS round changed (9 new names + 19 names whose size moved),
-        // and the base directory serves everything else. Verified 2026-10-26 by asking both directories for every
-        // one of the 28 changed chunks: the line-0 directory answered with exactly the announced size, 28/28, and
-        // for 30 sampled unchanged chunks the base directory answered and the line-0 directory answered 404.
-        // Listing-based selection alone would be wrong: the base manifest lists 10,419 chunks, 19 of them stale,
-        // and those stale copies are also served under the base directory with the stale size.
-        Dictionary<(string Section, string Name), string> provider = [];
-        if (older is not null && !string.IsNullOrEmpty(baseVersion))
-        {
-            foreach (((string Section, string Name) key, NeteaseGamesBigChunk chunk) in older.Chunks)
-            {
-                // A chunk the line-0 copy re-cut is served by the line-0 directory; one it left untouched is
-                // served by the base directory.
-                bool unchanged = line0 is not null &&
-                                 line0.Chunks.TryGetValue(key, out NeteaseGamesBigChunk? current) &&
-                                 current.Size == chunk.Size &&
-                                 current.Paths.SequenceEqual(chunk.Paths);
-
-                provider[key] = unchanged ? baseVersion : contentVersion;
-            }
-        }
-
-        if (line0 is not null)
-        {
-            foreach ((string Section, string Name) key in line0.Chunks.Keys)
-            {
-                // A name the base manifest does not list at all is new this round, so the line-0 directory serves it.
-                provider.TryAdd(key, contentVersion);
-            }
-        }
+        // Which directory serves a chunk is decided by a measured rule: a chunk whose size, hash, and paths all
+        // match the base manifest is served by the base directory; any added or modified chunk (including same-size
+        // hash-changed chunks such as `essential_1`) is served by the line-0 directory.
+        Dictionary<(string Section, string Name), string> provider =
+            NeteaseGamesIncrementalPatcher.BuildChunkProviderMap(
+                line0, older, contentVersion, baseVersion, normalizeToBigShader: false);
 
         // BuildSteps matches each chunk to the placements its resources landed at.
         foreach (NeteaseGamesBaseAssembler.Step step in NeteaseGamesBaseAssembler.BuildSteps(layout, ordered, string.Empty))
@@ -1539,29 +1602,11 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
                 skipped.Name);
         }
 
-        // A chunk this round re-cut or added is served by the line-0 directory, everything else by the base one.
-        // Keyed by name only: the section was rewritten above, and the two manifests agree on it anyway.
-        Dictionary<string, string> provider = new(StringComparer.Ordinal);
-        if (older is not null && !string.IsNullOrEmpty(baseVersion))
-        {
-            foreach (((string Section, string Name) key, NeteaseGamesBigChunk chunk) in older.Chunks)
-            {
-                bool unchanged = line0 is not null &&
-                                 line0.Chunks.TryGetValue(key, out NeteaseGamesBigChunk? current) &&
-                                 current.Size == chunk.Size &&
-                                 current.Paths.SequenceEqual(chunk.Paths);
-
-                provider[key.Name] = unchanged ? baseVersion : contentVersion;
-            }
-        }
-
-        if (line0 is not null)
-        {
-            foreach ((string Section, string Name) key in line0.Chunks.Keys)
-            {
-                provider.TryAdd(key.Name, contentVersion);
-            }
-        }
+        // A chunk whose size, hash, and paths all match the base manifest is served by the base directory; any
+        // added or modified chunk is served by the line-0 directory.
+        Dictionary<(string Section, string Name), string> provider =
+            NeteaseGamesIncrementalPatcher.BuildChunkProviderMap(
+                line0, older, contentVersion, baseVersion, normalizeToBigShader: true);
 
         NeteaseGamesBaseAssemblyPlan assembly = new()
         {
@@ -1570,7 +1615,7 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
 
         foreach (NeteaseGamesBaseAssembler.Step step in NeteaseGamesBaseAssembler.BuildSteps(layout, ordered, string.Empty))
         {
-            string source = provider.TryGetValue(step.Chunk.Name, out string? version)
+            string source = provider.TryGetValue((step.Chunk.Section, step.Chunk.Name), out string? version)
                 ? version
                 : contentVersion;
 
@@ -1826,12 +1871,25 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
     private static string BuildFamilyList(NeteaseGamesDownloadPlan plan)
     {
         List<string> families = [];
-        foreach (NeteaseGamesDownloadItem item in plan.Items)
+        if (plan.RemotePatchList is { Packages.Count: > 0 } remote)
         {
-            if (item.Kind is NeteaseGamesDownloadKind.Package or NeteaseGamesDownloadKind.Index &&
-                !families.Contains(item.TargetRelativePath, StringComparer.Ordinal))
+            foreach (string name in remote.Packages.Keys)
             {
-                families.Add(item.TargetRelativePath);
+                if (!families.Contains(name, StringComparer.Ordinal))
+                {
+                    families.Add(name);
+                }
+            }
+        }
+        else
+        {
+            foreach (NeteaseGamesDownloadItem item in plan.Items)
+            {
+                if (item.Kind is NeteaseGamesDownloadKind.Package or NeteaseGamesDownloadKind.Index &&
+                    !families.Contains(item.TargetRelativePath, StringComparer.Ordinal))
+                {
+                    families.Add(item.TargetRelativePath);
+                }
             }
         }
 
@@ -1854,6 +1912,143 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
         }
 
         return builder.Append(']').ToString();
+    }
+
+    /// <summary>
+    ///     Plans incremental base-tier and shader-tier updates when <c>@bigpatchmd5@</c> or
+    ///     <c>@shadercachelistmd5@</c> moved on an existing installation.
+    /// </summary>
+    private static async Task PlanIncrementalTiersAsync(
+        NeteaseGamesGameManager manager,
+        NeteaseGamesDownloadPlan plan,
+        string gamePath,
+        NeteaseGamesPatchManifest manifest,
+        NeteaseGamesLocalState localState,
+        CancellationToken token)
+    {
+        string patchDirectory = Path.Combine(gamePath, NeteaseGamesPaths.PatchDirectoryRelativePath);
+        string contentVersion = manifest.ContentVersion;
+        string? baseVersion = manifest.BaseVersion;
+
+        bool baseMoved = manifest.IsBigPatchOpen &&
+                         !string.IsNullOrEmpty(manifest.BigPatchMd5) &&
+                         !string.IsNullOrEmpty(localState.BigPatchMd5) &&
+                         !string.Equals(localState.BigPatchMd5, manifest.BigPatchMd5, StringComparison.Ordinal);
+
+        if (baseMoved && plan.RemotePatchList is not null)
+        {
+            string baseIndexPath = Path.Combine(patchDirectory, NeteaseGamesBaseIndex.FileName);
+            Dictionary<string, NeteaseGamesBaseIndexWriter.Row>? localBaseRows =
+                NeteaseGamesBaseIndex.ReadRows(baseIndexPath, NeteaseGamesBaseIndex.TableName);
+
+            if (localBaseRows is not null)
+            {
+                NeteaseGamesBigPatchList? line0 = await manager.FetchBigPatchListAsync(contentVersion, token)
+                    .ConfigureAwait(false);
+                NeteaseGamesBigPatchList? older = null;
+                if (!string.IsNullOrEmpty(baseVersion) &&
+                    !string.Equals(baseVersion, contentVersion, StringComparison.Ordinal))
+                {
+                    older = await manager.FetchBigPatchListAsync(baseVersion, token).ConfigureAwait(false);
+                }
+
+                if (line0 is not null || older is not null)
+                {
+                    NeteaseGamesPatchList? localPatchList = NeteaseGamesLocalState.ReadPatchList(gamePath);
+                    NeteaseGamesIncrementalTierPlan basePlan = NeteaseGamesIncrementalPatcher.BuildBasePlan(
+                        localBaseRows,
+                        plan.RemotePatchList,
+                        localPatchList,
+                        patchDirectory,
+                        line0,
+                        older,
+                        contentVersion,
+                        baseVersion);
+
+                    plan.BaseIncrementalPatch = basePlan;
+                    AppendLooseChunks(plan, basePlan.LooseChunks);
+
+                    SharedStatic.InstanceLogger?.LogInformation(
+                        "[NeteaseGames] Planned incremental base update: complete={Complete}, chunks={Chunks} ({Size} B), loose={Loose}, removed={Removed}, unresolved={Missing}",
+                        basePlan.IsComplete, basePlan.Chunks.Count, basePlan.DownloadSize,
+                        basePlan.LooseChunks.Count, basePlan.RemovedPaths.Count, basePlan.MissingResourceCount);
+                }
+            }
+            else
+            {
+                SharedStatic.InstanceLogger?.LogWarning(
+                    "[NeteaseGames] Local Patch.mpkinfo could not be read cleanly (missing, corrupt, or active WAL); incremental base update unavailable");
+            }
+        }
+
+        bool shaderMoved = !string.IsNullOrEmpty(manifest.ShaderCacheListMd5) &&
+                           !string.IsNullOrEmpty(localState.ShaderCacheListMd5) &&
+                           !string.Equals(localState.ShaderCacheListMd5, manifest.ShaderCacheListMd5,
+                               StringComparison.Ordinal);
+
+        if (shaderMoved)
+        {
+            string shaderIndexPath = Path.Combine(patchDirectory, ShaderIndexFileName);
+            Dictionary<string, NeteaseGamesBaseIndexWriter.Row>? localShaderRows =
+                NeteaseGamesBaseIndex.ReadRows(shaderIndexPath, NeteaseGamesBaseIndex.ShaderTableName);
+
+            if (localShaderRows is not null)
+            {
+                NeteaseGamesShaderCacheList? cacheList = await manager
+                    .FetchShaderCacheListAsync(contentVersion, token).ConfigureAwait(false);
+                NeteaseGamesBigPatchList? line0 = await manager
+                    .FetchShaderPoolAsync(contentVersion, token).ConfigureAwait(false);
+                NeteaseGamesBigPatchList? older = null;
+                if (!string.IsNullOrEmpty(baseVersion) &&
+                    !string.Equals(baseVersion, contentVersion, StringComparison.Ordinal))
+                {
+                    older = await manager.FetchShaderPoolAsync(baseVersion, token).ConfigureAwait(false);
+                }
+
+                if (cacheList is not null && (line0 is not null || older is not null))
+                {
+                    plan.ShaderCacheList = cacheList;
+                    NeteaseGamesIncrementalTierPlan shaderPlan = NeteaseGamesIncrementalPatcher.BuildShaderPlan(
+                        localShaderRows,
+                        cacheList,
+                        line0,
+                        older,
+                        contentVersion,
+                        baseVersion);
+
+                    if (shaderPlan.IsComplete)
+                    {
+                        plan.ShaderIncrementalPatch = shaderPlan;
+                        SharedStatic.InstanceLogger?.LogInformation(
+                            "[NeteaseGames] Planned incremental shader update: chunks={Chunks} ({Size} B), removed={Removed}",
+                            shaderPlan.Chunks.Count, shaderPlan.DownloadSize, shaderPlan.RemovedPaths.Count);
+                    }
+                    else
+                    {
+                        SharedStatic.InstanceLogger?.LogWarning(
+                            "[NeteaseGames] Incremental shader update left {Missing} unresolved resources; game client will handle remaining shaders",
+                            shaderPlan.MissingResourceCount);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void AppendLooseChunks(NeteaseGamesDownloadPlan plan, IReadOnlyList<NeteaseGamesBaseLooseChunk> looseChunks)
+    {
+        foreach (NeteaseGamesBaseLooseChunk loose in looseChunks)
+        {
+            plan.Items.Add(new NeteaseGamesDownloadItem
+            {
+                RelativePath = NeteaseGamesContentEndpoints.GetBigPatchContentPath(
+                    loose.SourceVersion, loose.Chunk.Section, loose.Chunk.Name),
+                TargetRelativePath = loose.Chunk.Paths[0].Replace('/', Path.DirectorySeparatorChar),
+                Kind = NeteaseGamesDownloadKind.BaseFile,
+                ExpectedSize = loose.Chunk.Size,
+                Hosts = NeteaseGamesContentEndpoints.GetBigPatchHosts(),
+                RequiresSignature = false
+            });
+        }
     }
 
     /// <summary>

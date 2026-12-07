@@ -223,16 +223,20 @@ public sealed class NeteaseGamesDownloadPlan
     /// </summary>
     public NeteaseGamesBaseAssemblyPlan? BaseAssembly { get; set; }
 
-    /// <summary>
-    ///     The shader tier work of a fresh installation, or <c>null</c> when the plan has none.
-    ///     <para>
-    ///         The shader tier (<c>ResourceExA.mpk</c> + <c>ResourceExA1..16.mpk</c>, 4,989,773,170 bytes on the live
-    ///         branch) is not part of the patch list either; it is assembled from the <c>big_shader</c> chunk pool the
-    ///         same way the base tier is assembled from <c>big_common</c>. Leaving it out is what made a fresh
-    ///         installation produce an installation the game cannot read.
-    ///     </para>
-    /// </summary>
+    /// <summary>The shader tier work of a fresh installation, or <c>null</c> when the plan has none.</summary>
     public NeteaseGamesBaseAssemblyPlan? ShaderAssembly { get; set; }
+
+    /// <summary>
+    ///     Incremental base-tier update plan (<c>Patch*.mpk</c> + <c>Patch.mpkinfo</c>) when an update round
+    ///     advances <c>@bigpatchmd5@</c>, or <c>null</c> when the base tier did not change.
+    /// </summary>
+    public NeteaseGamesIncrementalTierPlan? BaseIncrementalPatch { get; set; }
+
+    /// <summary>
+    ///     Incremental shader-tier update plan (<c>ResourceExA*.mpk</c> + <c>ResourceExA.patchinfo</c> +
+    ///     <c>ResourceExA.mpkinfo</c>) when an update round advances <c>@shadercachelistmd5@</c>, or <c>null</c>.
+    /// </summary>
+    public NeteaseGamesIncrementalTierPlan? ShaderIncrementalPatch { get; set; }
 
     /// <summary>The shader cache list of the round, when it was fetched (it carries the per-resource hash and size).</summary>
     public NeteaseGamesShaderCacheList? ShaderCacheList { get; set; }
@@ -264,10 +268,13 @@ public sealed class NeteaseGamesDownloadPlan
     /// <summary>Whether the plan is empty (nothing to do).</summary>
     public bool IsEmpty => Items.Count == 0 &&
                            (BaseAssembly is null || BaseAssembly.Steps.Count == 0) &&
-                           (ShaderAssembly is null || ShaderAssembly.Steps.Count == 0);
+                           (ShaderAssembly is null || ShaderAssembly.Steps.Count == 0) &&
+                           (BaseIncrementalPatch is null || !BaseIncrementalPatch.HasChanges) &&
+                           (ShaderIncrementalPatch is null || !ShaderIncrementalPatch.HasChanges);
 
     /// <summary>
-    ///     The number of objects the run actually downloads: every assembled chunk plus every plan item.
+    ///     The number of objects the run actually downloads: every assembled chunk plus every incremental chunk
+    ///     plus every plan item.
     ///     <para>
     ///         This is the denominator of the host's "N / M" badge. It deliberately counts chunks: the two tier
     ///         assemblies download ~11,000 of them and take the overwhelming majority of a fresh installation, so
@@ -278,7 +285,9 @@ public sealed class NeteaseGamesDownloadPlan
     public int TotalWorkUnits
         => Items.Count +
            (BaseAssembly?.Steps.Count ?? 0) +
-           (ShaderAssembly?.Steps.Count ?? 0);
+           (ShaderAssembly?.Steps.Count ?? 0) +
+           (BaseIncrementalPatch?.Chunks.Count ?? 0) +
+           (ShaderIncrementalPatch?.Chunks.Count ?? 0);
 
     /// <summary>The number of bytes that are already on disk.</summary>
     public long DownloadedSize => Interlocked.Read(ref _downloaded);
@@ -297,6 +306,16 @@ public sealed class NeteaseGamesDownloadPlan
             if (ShaderAssembly is not null)
             {
                 total += ShaderAssembly.AssemblySize;
+            }
+
+            if (BaseIncrementalPatch is not null)
+            {
+                total += BaseIncrementalPatch.DownloadSize;
+            }
+
+            if (ShaderIncrementalPatch is not null)
+            {
+                total += ShaderIncrementalPatch.DownloadSize;
             }
 
             foreach (NeteaseGamesDownloadItem item in Items)

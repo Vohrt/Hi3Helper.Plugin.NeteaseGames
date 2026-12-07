@@ -82,6 +82,177 @@ public sealed class NeteaseGamesBaseIndex
     /// <summary>The shard id to the number of resources the index places in that shard.</summary>
     public IReadOnlyDictionary<int, int> ShardCounts => _shardCounts;
 
+    /// <summary>
+    ///     Reads every non-directory resource row from a base or shader SQLite index (<c>Patch.mpkinfo</c> or
+    ///     <c>ResourceExA.patchinfo</c>), keyed by plaintext virtual resource path.
+    ///     <para>
+    ///         Fails closed (returns <c>null</c>) when an uncheckpointed <c>-wal</c> file is present or when any
+    ///         leaf cell overflows a single page, so an incremental update never rewrites an index with partial data.
+    ///     </para>
+    /// </summary>
+    /// <param name="path">The SQLite database file.</param>
+    /// <param name="tableName">The table to read (<c>info0</c>).</param>
+    public static Dictionary<string, NeteaseGamesBaseIndexWriter.Row>? ReadRows(string path, string tableName = TableName)
+    {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        string walPath = path + "-wal";
+        try
+        {
+            if (File.Exists(walPath) && new FileInfo(walPath).Length > 0)
+            {
+                return null;
+            }
+
+            using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            return ReadRows(stream, tableName);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     Reads every non-directory resource row from a base or shader SQLite index stream, keyed by plaintext
+    ///     virtual resource path.
+    /// </summary>
+    /// <param name="stream">The database content positioned at byte 0.</param>
+    /// <param name="tableName">The table to read (<c>info0</c>).</param>
+    public static Dictionary<string, NeteaseGamesBaseIndexWriter.Row>? ReadRows(Stream stream, string tableName = TableName)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentException.ThrowIfNullOrEmpty(tableName);
+
+        byte[] header = new byte[100];
+        if (stream.ReadAtLeast(header, header.Length, throwOnEndOfStream: false) < header.Length)
+        {
+            return null;
+        }
+
+        if (!header.AsSpan(0, SqliteMagicLength).SequenceEqual("SQLite format 3\0"u8))
+        {
+            return null;
+        }
+
+        int pageSize = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(16));
+        if (pageSize == 1)
+        {
+            pageSize = 65536;
+        }
+
+        if (pageSize < 512 || pageSize > 65536)
+        {
+            return null;
+        }
+
+        byte[] page = new byte[pageSize];
+        uint? tableRoot = FindTableRootPage(stream, page, pageSize, tableName);
+        if (tableRoot is null)
+        {
+            return null;
+        }
+
+        Dictionary<string, NeteaseGamesBaseIndexWriter.Row> rows = new(StringComparer.Ordinal);
+        HashSet<uint> visited = [];
+        Stack<uint> pending = new();
+        pending.Push(tableRoot.Value);
+
+        while (pending.Count > 0)
+        {
+            uint pageNumber = pending.Pop();
+            if (!visited.Add(pageNumber))
+            {
+                continue;
+            }
+
+            long offset = (long)(pageNumber - 1) * pageSize;
+            if (offset < 0 || offset >= stream.Length)
+            {
+                return null;
+            }
+
+            stream.Position = offset;
+            if (stream.ReadAtLeast(page, pageSize, throwOnEndOfStream: false) < PageHeaderSize)
+            {
+                return null;
+            }
+
+            int headerOffset = pageNumber == 1 ? 100 : 0;
+            int type = page[headerOffset];
+            int cellCount = BinaryPrimitives.ReadUInt16BigEndian(page.AsSpan(headerOffset + 3));
+            bool interior = type is TableInterior or InteriorIndex;
+            int cellPointerStart = headerOffset + (interior ? 12 : 8);
+
+            if (interior)
+            {
+                pending.Push(BinaryPrimitives.ReadUInt32BigEndian(page.AsSpan(headerOffset + 8)));
+                for (int cell = 0; cell < cellCount; cell++)
+                {
+                    int pointer = cellPointerStart + cell * 2;
+                    if (pointer + 2 > pageSize)
+                    {
+                        break;
+                    }
+
+                    int cellOffset = BinaryPrimitives.ReadUInt16BigEndian(page.AsSpan(pointer));
+                    if (cellOffset + 4 <= pageSize)
+                    {
+                        pending.Push(BinaryPrimitives.ReadUInt32BigEndian(page.AsSpan(cellOffset)));
+                    }
+                }
+
+                continue;
+            }
+
+            if (type != TableLeaf)
+            {
+                continue;
+            }
+
+            for (int cell = 0; cell < cellCount; cell++)
+            {
+                int pointer = cellPointerStart + cell * 2;
+                if (pointer + 2 > pageSize)
+                {
+                    return null;
+                }
+
+                int cellOffset = BinaryPrimitives.ReadUInt16BigEndian(page.AsSpan(pointer));
+                if (!TryReadRecord(page, cellOffset, pageSize, out ReadOnlySpan<byte> record))
+                {
+                    // Fail closed if any leaf cell cannot be read inline (e.g. unexpected overflow page).
+                    return null;
+                }
+
+                if (!TryReadKeyAndValue(record, out ReadOnlySpan<byte> keyBytes, out ReadOnlySpan<byte> value) ||
+                    value.Length < 28)
+                {
+                    continue;
+                }
+
+                bool isDirectory = value[18] != 0;
+                uint resourceSize = BinaryPrimitives.ReadUInt32LittleEndian(value);
+                if (isDirectory || resourceSize == 0)
+                {
+                    continue;
+                }
+
+                ushort shardId = BinaryPrimitives.ReadUInt16LittleEndian(value[8..]);
+                ulong hash = BinaryPrimitives.ReadUInt64LittleEndian(value[10..]);
+                uint start = BinaryPrimitives.ReadUInt32LittleEndian(value[20..]);
+
+                string filepath = System.Text.Encoding.UTF8.GetString(NeteaseGamesBaseIndexWriter.Obfuscate(keyBytes));
+                rows[filepath] = new NeteaseGamesBaseIndexWriter.Row(filepath, resourceSize, shardId, start, hash);
+            }
+        }
+
+        return rows.Count > 0 ? rows : null;
+    }
+
     /// <summary>Reads the index from a <c>Patch.mpkinfo</c> file.</summary>
     /// <param name="path">The database file.</param>
     /// <returns>The index, or <c>null</c> when the file is missing, unreadable or malformed.</returns>
@@ -481,6 +652,45 @@ public sealed class NeteaseGamesBaseIndex
         }
 
         value = record.Slice(start, size);
+        return true;
+    }
+
+    /// <summary>Walks a two-column record and returns column 0 (BLOB/TEXT) and column 1 (BLOB).</summary>
+    private static bool TryReadKeyAndValue(
+        ReadOnlySpan<byte> record,
+        out ReadOnlySpan<byte> key,
+        out ReadOnlySpan<byte> value)
+    {
+        key = default;
+        value = default;
+
+        int cursor = 0;
+        if (!TryReadVarint(record, ref cursor, out long headerSize) || headerSize > record.Length)
+        {
+            return false;
+        }
+
+        int headerEnd = (int)headerSize;
+        if (!TryReadVarint(record, ref cursor, out long firstType) ||
+            !TryReadVarint(record, ref cursor, out long secondType))
+        {
+            return false;
+        }
+
+        if (firstType < 12 || secondType < 12 || (secondType - 12) % 2 != 0)
+        {
+            return false;
+        }
+
+        int keySize = SerialTypeSize(firstType);
+        int valueSize = (int)((secondType - 12) / 2);
+        if (keySize <= 0 || valueSize <= 0 || headerEnd + keySize + valueSize > record.Length)
+        {
+            return false;
+        }
+
+        key = record.Slice(headerEnd, keySize);
+        value = record.Slice(headerEnd + keySize, valueSize);
         return true;
     }
 
