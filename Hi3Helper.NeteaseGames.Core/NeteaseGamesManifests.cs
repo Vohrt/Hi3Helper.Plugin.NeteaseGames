@@ -500,11 +500,9 @@ public sealed record NeteaseGamesPatchManifest
                     engineVersion = engineElement.GetString() ?? string.Empty;
                 }
 
-                // `@bigpatchopen@` is a branch level switch that lets a patch touch the base shard tier
-                // (Patch.mpk / Patch1..127), measured on 2026-10-23 with the value `true`. `@is_full@` marks a
-                // full-package round. Neither tier is reachable by the plugin (see PROTOCOL-VERIFIED §5.4), so
-                // both are surfaced instead of being silently ignored: a round with the switch on may rewrite
-                // shards the plugin cannot fetch, and completing it would leave a half-updated installation.
+                // `@bigpatchopen@` is a branch-level flag indicating the base shard tier (`Patch.mpk` / `Patch1..N`)
+                // may move on this round (verified against `@bigpatchmd5@` and handled natively by
+                // `NeteaseGamesIncrementalPatcher`). `@is_full@` marks a full-package round.
                 if (metadata.TryGetProperty("@bigpatchopen@", out JsonElement bigPatchElement) &&
                     bigPatchElement.ValueKind is JsonValueKind.True or JsonValueKind.False)
                 {

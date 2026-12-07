@@ -16,9 +16,8 @@ namespace Hi3Helper.NeteaseGames.Tests;
 ///         (checked against all 127 shard files).
 ///     </para>
 ///     <para>
-///         These tests cover the parts that can be asserted without a real installation: the format guards and the
-///         record layout. The end-to-end check against a live database lives in the probe tool
-///         (<c>tools/re/BaseProbe</c>), because a full database cannot be synthesised cheaply in a unit test.
+///         These tests cover the format guards and record layout; round-trip SQLite read/write coverage lives in
+///         <see cref="IncrementalBaseAndShaderPatchTests" /> and <see cref="BaseIndexWriterTests" />.
 ///     </para>
 /// </summary>
 public class BaseIndexTests
