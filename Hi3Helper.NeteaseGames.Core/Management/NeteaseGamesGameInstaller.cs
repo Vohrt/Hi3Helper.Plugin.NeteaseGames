@@ -579,7 +579,16 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
         // game path alone (measured 2026-10-26: size 0 after a successful probe, while a direct BuildPlanAsync on the
         // same installation returned 16,753,304 bytes).
         NeteaseGamesDownloadPlan? cached = _cachedPlan;
-        if (cached is not null && _cachedPlanGamePath == gamePath && !cached.IsRemoteListUnavailable)
+        bool currentHasEngineUpdate = _manager?.HasEngineUpdate ?? false;
+        string currentEngineVersion = _manager?.RemoteManifest?.CurrentVersion ?? string.Empty;
+        long currentPatchVersion = _manager?.RemotePatchVersion ?? 0;
+
+        if (cached is not null &&
+            _cachedPlanGamePath == gamePath &&
+            !cached.IsRemoteListUnavailable &&
+            cached.HasEngineUpdate == currentHasEngineUpdate &&
+            cached.PatchVersion == currentPatchVersion &&
+            string.Equals(cached.LatestEngineVersion, currentEngineVersion, StringComparison.Ordinal))
         {
             return cached;
         }
@@ -622,10 +631,13 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
         // 1. The engine payload (mini pack): loose files below /loose_file/mini_pack_<version>/.
         NeteaseGamesMiniPackManifest? miniPack = manager.RemoteManifest;
 
+        bool isEngineUpdate = !isFreshInstall && mode == NeteaseGamesPlanMode.Update && manager.HasEngineUpdate;
+
         NeteaseGamesDownloadPlan plan = new()
         {
             StagingDirectory = stagingDirectory,
             IsFreshInstall = isFreshInstall,
+            HasEngineUpdate = isEngineUpdate,
             PatchVersion = manager.RemotePatchVersion,
             LauncherRecord = manager.RemotePatchManifestText,
             LatestEngineVersion = miniPack?.CurrentVersion ?? string.Empty,
@@ -638,8 +650,7 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
 
         // A repair checks the engine against what is on disk; it does not chase a newer engine version, which
         // is the update's job (the engine payload of a newer version would otherwise replace a healthy one).
-        bool checkEnginePayload = isFreshInstall || engineMissing ||
-                                  (mode == NeteaseGamesPlanMode.Update && manager.HasEngineUpdate);
+        bool checkEnginePayload = isFreshInstall || engineMissing || isEngineUpdate;
 
         if (miniPack is not null && !string.IsNullOrEmpty(miniPack.LooseFileParentDir) && checkEnginePayload)
         {
@@ -659,6 +670,10 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
                 plan.PackageCheck = packageCheck;
             }
 
+            Dictionary<string, NeteaseGamesEngineFile>? localEngineManifest = isEngineUpdate
+                ? ReadLocalEngineManifestMap(gamePath)
+                : null;
+
             foreach (NeteaseGamesEngineFile file in engineFiles)
             {
                 // `used_del_dir\mpk_res\...` looks like a delete marker but is not: it delivers the root level
@@ -670,9 +685,14 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
 
                 string localPath = Path.Combine(gamePath, targetRelative.Replace('/', Path.DirectorySeparatorChar));
 
-                // Engine files are verified by size (the vendor hash algorithm is not known), so the same check
-                // serves the update, the repair and the fresh install.
-                if (!engineMissing && IsLocalFileComplete(localPath, file.Size, verifyOnDisk))
+                if (!NeedsEngineFileDownload(
+                        localPath,
+                        targetRelative,
+                        file,
+                        engineMissing,
+                        isEngineUpdate,
+                        verifyOnDisk,
+                        localEngineManifest))
                 {
                     continue;
                 }
@@ -692,8 +712,7 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
             // it and never kept a copy, so a fresh installation had no Engine\md5_engine.txt - the file the official
             // installation carries (21,811 bytes, measured 2026-10-26) and the game verifies its engine against.
             string engineListPath = Path.Combine(gamePath, NeteaseGamesPaths.EngineMd5RelativePath);
-            if (isFreshInstall || !File.Exists(engineListPath) ||
-                (mode == NeteaseGamesPlanMode.Update && manager.HasEngineUpdate))
+            if (isFreshInstall || !File.Exists(engineListPath) || isEngineUpdate)
             {
                 plan.Items.Add(new NeteaseGamesDownloadItem
                 {
@@ -1028,6 +1047,77 @@ public partial class NeteaseGamesGameInstaller : GameInstallerBase
         {
             return false;
         }
+    }
+
+    /// <summary>
+    ///     Loads the local <c>Engine\md5_engine.txt</c> indexed by resolved game-root relative target path
+    ///     (case-insensitive) for hash-level engine update diffing.
+    /// </summary>
+    internal static Dictionary<string, NeteaseGamesEngineFile> ReadLocalEngineManifestMap(string gamePath)
+    {
+        Dictionary<string, NeteaseGamesEngineFile> map = new(StringComparer.OrdinalIgnoreCase);
+        string path = Path.Combine(gamePath, NeteaseGamesPaths.EngineMd5RelativePath);
+        if (!File.Exists(path))
+        {
+            return map;
+        }
+
+        try
+        {
+            IReadOnlyList<NeteaseGamesEngineFile> localFiles =
+                NeteaseGamesEnginePatcher.ParseEngineFileList(File.ReadAllText(path));
+            foreach (NeteaseGamesEngineFile entry in localFiles)
+            {
+                map[NeteaseGamesEnginePatcher.ResolveTargetPath(entry)] = entry;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Fall back to empty map so every engine file is conservatively refreshed.
+        }
+
+        return map;
+    }
+
+    /// <summary>
+    ///     Decides whether an engine payload file from the remote <c>md5_engine.txt</c> must be downloaded.
+    ///     <para>
+    ///         During an engine update, files such as <c>Built.version</c>, <c>dump.config</c>,
+    ///         <c>Resources.mpkinfo</c>, <c>ResourceExA.mpk</c>, <c>ResourceExB.mpk</c>, and engine DLLs frequently
+    ///         preserve exact byte size while changing content hash (measured 2026-12-07 on
+    ///         <c>mini_pack_202612011105</c> -&gt; <c>mini_pack_202612041623</c>: 15 of 26 changed files kept the
+    ///         exact same size). Comparing disk size alone skipped all 15 files; hash-diffing against the local
+    ///         <c>Engine\md5_engine.txt</c> ensures every changed file is updated.
+    ///     </para>
+    /// </summary>
+    public static bool NeedsEngineFileDownload(
+        string localPath,
+        string targetRelativePath,
+        NeteaseGamesEngineFile remoteFile,
+        bool engineMissing,
+        bool isEngineUpdate,
+        bool verifyOnDisk,
+        IReadOnlyDictionary<string, NeteaseGamesEngineFile>? localEngineManifest)
+    {
+        ArgumentNullException.ThrowIfNull(remoteFile);
+
+        if (engineMissing || !IsLocalFileComplete(localPath, remoteFile.Size, verifyOnDisk))
+        {
+            return true;
+        }
+
+        if (!isEngineUpdate)
+        {
+            return false;
+        }
+
+        if (localEngineManifest is null ||
+            !localEngineManifest.TryGetValue(targetRelativePath, out NeteaseGamesEngineFile? localEntry))
+        {
+            return true;
+        }
+
+        return localEntry.Hash != remoteFile.Hash || localEntry.Size != remoteFile.Size;
     }
 
     /// <summary>

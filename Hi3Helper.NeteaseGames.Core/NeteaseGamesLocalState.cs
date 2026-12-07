@@ -1024,6 +1024,110 @@ public sealed class NeteaseGamesLocalState
         }
     }
 
+    /// <summary>
+    ///     Refreshes the engine-derived vendor bookkeeping files after an engine payload (mini-pack) update has been
+    ///     moved into place on an existing installation.
+    ///     <para>
+    ///         Updates <c>pkgversion</c>, <c>pkgcheck</c>, <c>latest_engine_ver</c>, <c>gameversion</c> (engine hash
+    ///         + package version + patch version), and both <c>LocalData\Patch\versiondata.json</c> and
+    ///         <c>Documents\versiondata.json</c> (<c>package_version</c> and <c>patch_version</c>), while preserving
+    ///         any unrelated client fields such as <c>engine_version</c> / <c>shader_version</c>.
+    ///     </para>
+    /// </summary>
+    public static void RefreshEngineUpdateBookkeeping(
+        string gameDirectory,
+        long patchVersion,
+        string? latestEngineVersion,
+        string? engineVersion,
+        long packageVersionOverride = 0,
+        string? packageCheckOverride = null)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(gameDirectory);
+
+        string patchDirectory = Path.Combine(gameDirectory, NeteaseGamesPaths.PatchDirectoryRelativePath);
+        string documentsDirectory = Path.Combine(gameDirectory, NeteaseGamesPaths.DocumentsRelativePath);
+        Directory.CreateDirectory(patchDirectory);
+        Directory.CreateDirectory(documentsDirectory);
+
+        long packageVersion = packageVersionOverride > 0
+            ? packageVersionOverride
+            : ReadPackageVersionFromEnginePayload(gameDirectory);
+        string packageCheck = !string.IsNullOrWhiteSpace(packageCheckOverride)
+            ? packageCheckOverride.Trim()
+            : ReadPackageCheckFromEngineList(gameDirectory);
+        string resolvedEngineVersion = !string.IsNullOrWhiteSpace(engineVersion)
+            ? engineVersion.Trim()
+            : ReadText(Path.Combine(gameDirectory, NeteaseGamesPaths.BuiltVersionRelativePath));
+
+        if (packageVersion > 0)
+        {
+            WriteAtomicText(Path.Combine(patchDirectory, NeteaseGamesPaths.PackageVersionFileName),
+                packageVersion.ToString(CultureInfo.InvariantCulture));
+        }
+
+        if (!string.IsNullOrEmpty(packageCheck))
+        {
+            WriteAtomicText(Path.Combine(patchDirectory, NeteaseGamesPaths.PackageCheckFileName), packageCheck);
+        }
+
+        if (!string.IsNullOrWhiteSpace(latestEngineVersion))
+        {
+            WriteAtomicText(Path.Combine(patchDirectory, NeteaseGamesPaths.LatestEngineVersionFileName),
+                latestEngineVersion.Trim());
+        }
+
+        long effectivePackageVersion = packageVersion > 0
+            ? packageVersion
+            : ReadInt(Path.Combine(patchDirectory, NeteaseGamesPaths.PackageVersionFileName));
+        long effectivePatchVersion = patchVersion > 0
+            ? patchVersion
+            : Read(gameDirectory).PatchVersion;
+
+        if (effectivePackageVersion > 0 && effectivePatchVersion > 0)
+        {
+            WriteAtomicText(Path.Combine(patchDirectory, NeteaseGamesPaths.GameVersionFileName),
+                BuildGameVersionToken(resolvedEngineVersion, effectivePackageVersion, effectivePatchVersion));
+        }
+
+        UpdateVersionDataFile(Path.Combine(patchDirectory, NeteaseGamesPaths.VersionDataFileName),
+            effectivePackageVersion, effectivePatchVersion);
+        UpdateVersionDataFile(Path.Combine(documentsDirectory, NeteaseGamesPaths.VersionDataFileName),
+            effectivePackageVersion, effectivePatchVersion);
+    }
+
+    private static void UpdateVersionDataFile(string versionDataPath, long packageVersion, long patchVersion)
+    {
+        try
+        {
+            if (File.Exists(versionDataPath))
+            {
+                string json = File.ReadAllText(versionDataPath);
+                if (packageVersion > 0)
+                {
+                    json = ReplaceJsonNumber(json, "\"package_version\"", packageVersion);
+                }
+
+                if (patchVersion > 0)
+                {
+                    json = ReplaceJsonString(json, "\"patch_version\"",
+                        patchVersion.ToString(CultureInfo.InvariantCulture));
+                }
+
+                WriteAtomicText(versionDataPath, json);
+            }
+            else if (packageVersion > 0 && patchVersion > 0)
+            {
+                string versionDataJson = string.Create(CultureInfo.InvariantCulture,
+                    $"{{\"package_version\": {packageVersion}, \"patch_version\": \"{patchVersion}\"}}");
+                WriteAtomicText(versionDataPath, versionDataJson);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best effort only.
+        }
+    }
+
     private static void WriteAtomicText(string path, string content)
     {
         string temporary = path + ".tmp";
@@ -1085,7 +1189,7 @@ public sealed class NeteaseGamesLocalState
                 string record = BuildLauncherRecord(manifest, version);
                 string path = Path.Combine(patchDirectory, NeteaseGamesPaths.PatchMd5FileName);
                 byte[] encrypted = NeteaseGamesCrypto.EncryptHexEnvelope(System.Text.Encoding.UTF8.GetBytes(record));
-                File.WriteAllBytes(path, encrypted);
+                WriteAtomicBytes(path, encrypted);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
             {
@@ -1102,8 +1206,8 @@ public sealed class NeteaseGamesLocalState
     }
 
     /// <summary>
-    ///     Rebuilds the launcher record with the installed version in its fourth line, keeping the rest of the
-    ///     manifest intact.
+    ///     Rebuilds the launcher record with the installed version in its fourth line, preserving the blank line
+    ///     before the JSON body (<c>\n\n{</c>) that <c>ywzh.exe</c> requires to parse <c>@metadata@</c>.
     /// </summary>
     /// <param name="manifest">The remote manifest (decrypted text).</param>
     /// <param name="version">The installed version.</param>
@@ -1134,13 +1238,75 @@ public sealed class NeteaseGamesLocalState
             hash = lines[1];
         }
 
-        // The body carries the version twice: in @metadata@ and (for completeness) in the normal block. Both are
-        // replaced so a reader that consults either field agrees.
-        body = ReplaceJsonNumber(body, "\"@private_res_version@\"", version);
-        body = ReplaceJsonNumber(body, "\"@private_patch_version@\"", version);
-        body = ReplaceJsonNumber(body, "\"@private_script_version@\"", version);
+        // When the manifest already carries the installed version, keep its JSON body verbatim so distinct
+        // per-channel fields (e.g. `@private_script_version@` differing from `@private_res_version@`) are never
+        // clobbered. Only rewrite the version fields when the caller overrides the version.
+        if (ReadPatchMd5Version(manifest) != version)
+        {
+            body = ReplaceJsonVersionField(body, "\"@private_res_version@\"", version);
+            body = ReplaceJsonVersionField(body, "\"@private_patch_version@\"", version);
+            body = ReplaceJsonVersionField(body, "\"@private_script_version@\"", version);
+        }
 
-        return $"{contentVersion}\n{hash}\n0\n{version}\n{body}";
+        // Line 4 (between the version on line 3 and the JSON body on line 5) is ALWAYS a blank line in the
+        // official OB_patchmd5_windows64_normal.txt and on-disk patchmd5_windows64_normal.txt. Stripping that
+        // blank line shifts `{` onto line 4 and causes ywzh.exe's main-menu version check to reject the client
+        // with "客户端版本过低" (verified via live A/B test on 2026-12-07).
+        return $"{contentVersion}\n{hash}\n0\n{version}\n\n{body}";
+    }
+
+    /// <summary>
+    ///     Replaces a JSON property whose value is either an unquoted integer (<c>6582435</c>) or a quoted numeric
+    ///     string (<c>"6929939"</c>), preserving the original quoting style.
+    /// </summary>
+    private static string ReplaceJsonVersionField(string json, string property, long value)
+    {
+        int index = json.IndexOf(property, StringComparison.Ordinal);
+        if (index < 0)
+        {
+            return json;
+        }
+
+        int colon = json.IndexOf(':', index);
+        if (colon < 0)
+        {
+            return json;
+        }
+
+        int start = colon + 1;
+        while (start < json.Length && char.IsWhiteSpace(json[start]))
+        {
+            start++;
+        }
+
+        if (start >= json.Length)
+        {
+            return json;
+        }
+
+        if (json[start] == '"')
+        {
+            int close = json.IndexOf('"', start + 1);
+            if (close < 0)
+            {
+                return json;
+            }
+
+            return string.Concat(json.AsSpan(0, start + 1), value.ToString(CultureInfo.InvariantCulture), json.AsSpan(close));
+        }
+
+        int end = start;
+        while (end < json.Length && (char.IsDigit(json[end]) || json[end] == '-'))
+        {
+            end++;
+        }
+
+        if (end == start)
+        {
+            return json;
+        }
+
+        return string.Concat(json.AsSpan(0, start), value.ToString(CultureInfo.InvariantCulture), json.AsSpan(end));
     }
 
     /// <summary>Replaces the number of a JSON property, leaving the text untouched when it is absent.</summary>
@@ -1210,31 +1376,37 @@ public sealed class NeteaseGamesLocalState
             // Best effort only.
         }
 
-        try
+        // `versiondata.json` carries TWO independent versions and they must not be conflated:
+        //
+        //   package_version  6521279     the base package version (a different counter, `pkgversion`)
+        //   patch_version    "6589318"   the patch version this update advanced
+        //
+        // Writing the patch version into `package_version` (which an earlier revision did) corrupts the
+        // client's own bookkeeping: an update only advances the patch counter, never the base package one.
+        // Measured on disk 2026-10-23: {"package_version":6521279,"patch_version":"6589318", ...}.
+        string[] versionDataPaths =
+        [
+            Path.Combine(gameDirectory, NeteaseGamesPaths.DocumentsRelativePath, NeteaseGamesPaths.VersionDataFileName),
+            Path.Combine(patchDirectory, NeteaseGamesPaths.VersionDataFileName)
+        ];
+
+        foreach (string versionDataPath in versionDataPaths)
         {
-            string versionDataPath = Path.Combine(gameDirectory, NeteaseGamesPaths.DocumentsRelativePath,
-                "versiondata.json");
-            if (!File.Exists(versionDataPath))
+            try
             {
-                return;
+                if (!File.Exists(versionDataPath))
+                {
+                    continue;
+                }
+
+                string json = File.ReadAllText(versionDataPath);
+                json = ReplaceJsonString(json, "\"patch_version\"", version.ToString(CultureInfo.InvariantCulture));
+                WriteAtomicText(versionDataPath, json);
             }
-
-            string json = File.ReadAllText(versionDataPath);
-
-            // `versiondata.json` carries TWO independent versions and they must not be conflated:
-            //
-            //   package_version  6521279     the base package version (a different counter, `pkgversion`)
-            //   patch_version    "6589318"   the patch version this update advanced
-            //
-            // Writing the patch version into `package_version` (which an earlier revision did) corrupts the
-            // client's own bookkeeping: an update only advances the patch counter, never the base package one.
-            // Measured on disk 2026-10-23: {"package_version":6521279,"patch_version":"6589318", ...}.
-            json = ReplaceJsonString(json, "\"patch_version\"", version.ToString(CultureInfo.InvariantCulture));
-            File.WriteAllText(versionDataPath, json);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Best effort only.
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Best effort only.
+            }
         }
     }
 

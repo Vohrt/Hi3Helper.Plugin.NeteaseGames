@@ -29,7 +29,7 @@
       <_PluginVersionRaw Condition="'$(PluginVersion)' != ''">$(PluginVersion)</_PluginVersionRaw>
       <_PluginVersionRaw Condition="'$(_PluginVersionRaw)' == '' And '$(Version)' != ''">$(Version)</_PluginVersionRaw>
       <_PluginVersionRaw Condition="'$(_PluginVersionRaw)' == ''">$(VersionPrefix)</_PluginVersionRaw>
-      <_PluginVersionRaw Condition="'$(_PluginVersionRaw)' == ''">1.1.1</_PluginVersionRaw>
+      <_PluginVersionRaw Condition="'$(_PluginVersionRaw)' == ''">1.1.2</_PluginVersionRaw>
       <_PluginVersionString>$([System.String]::Copy('$(_PluginVersionRaw)').Split('-')[0].Split('+')[0])</_PluginVersionString>
     </PropertyGroup>
     <WriteLinesToFile File="$(_PluginVersionSource)"

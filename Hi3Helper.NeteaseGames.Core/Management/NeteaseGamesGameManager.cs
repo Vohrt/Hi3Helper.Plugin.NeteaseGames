@@ -35,6 +35,7 @@ public partial class NeteaseGamesGameManager : GameManagerBase
 
     private readonly object _syncRoot = new();
     private readonly HttpClient _httpClient;
+    private readonly bool _ownsHttpClient;
     private NeteaseGamesMiniPackManifest? _remoteManifest;
     private NeteaseGamesPatchManifest? _remotePatchManifest;
     private string? _remotePatchManifestText;
@@ -50,11 +51,18 @@ public partial class NeteaseGamesGameManager : GameManagerBase
     /// </summary>
     /// <param name="profileKey">Optional profile key for settings scoping.</param>
     public NeteaseGamesGameManager(string? profileKey = null)
+        : this(NeteaseGamesHttp.CreateClient(), profileKey, ownsHttpClient: true)
     {
+    }
+
+    internal NeteaseGamesGameManager(HttpClient httpClient, string? profileKey = null, bool ownsHttpClient = false)
+    {
+        ArgumentNullException.ThrowIfNull(httpClient);
         ProfileKey = string.IsNullOrWhiteSpace(profileKey)
             ? NeteaseGamesGameSettingsStore.DefaultProfileKey
             : profileKey.Trim();
-        _httpClient = NeteaseGamesHttp.CreateClient();
+        _httpClient = httpClient;
+        _ownsHttpClient = ownsHttpClient;
     }
 
     /// <inheritdoc/>
@@ -160,6 +168,13 @@ public partial class NeteaseGamesGameManager : GameManagerBase
             if (!IsInstalled)
             {
                 return false;
+            }
+
+            // An engine-only mini-pack update bumps Engine\Config\Built.version without advancing
+            // OB_patchmd5 line 3 (e.g. mini_pack_202612041623 while patch version stayed at 6929939).
+            if (HasEngineUpdate)
+            {
+                return true;
             }
 
             if (ApiGameVersion == GameVersion.Empty)
@@ -623,7 +638,11 @@ public partial class NeteaseGamesGameManager : GameManagerBase
     /// <inheritdoc/>
     public override void Dispose()
     {
-        _httpClient.Dispose();
+        if (_ownsHttpClient)
+        {
+            _httpClient.Dispose();
+        }
+
         base.Dispose();
     }
 }

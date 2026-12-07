@@ -210,7 +210,17 @@ public static class NeteaseGamesUpdateApplier
         }
         else
         {
-            if (plan.PackageVersion > 0)
+            if (plan.HasEngineUpdate)
+            {
+                NeteaseGamesLocalState.RefreshEngineUpdateBookkeeping(
+                    gameDirectory,
+                    plan.PatchVersion,
+                    plan.LatestEngineVersion,
+                    plan.EngineVersion,
+                    plan.PackageVersion,
+                    plan.PackageCheck);
+            }
+            else if (plan.PackageVersion > 0)
             {
                 NeteaseGamesLocalState.WritePackageVersionIfKnown(patchDirectory, plan.PackageVersion);
             }

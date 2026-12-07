@@ -185,6 +185,11 @@ public sealed class NeteaseGamesDownloadPlan
     public bool IsFreshInstall { get; init; }
 
     /// <summary>
+    ///     Whether this plan applies an engine payload (mini-pack) update to an existing installation.
+    /// </summary>
+    public bool HasEngineUpdate { get; init; }
+
+    /// <summary>
     ///     The <c>current_version</c> timestamp from the mini-pack manifest (written to <c>latest_engine_ver</c>).
     /// </summary>
     public string LatestEngineVersion { get; set; } = string.Empty;
